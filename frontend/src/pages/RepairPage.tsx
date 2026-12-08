@@ -1,0 +1,254 @@
+import React, { useState, useEffect } from "react";
+import { Repository, RepairProposal, VerificationRun, FailureDiagnosis } from "../types/api";
+import { api } from "../services/api";
+import { DiffViewer } from "../components/DiffViewer";
+import { StatusBadge } from "../components/StatusBadge";
+import {
+  ShieldCheck, CheckCircle2, XCircle, AlertTriangle,
+  Play, RefreshCw, FileDiff, Sparkles, Check, X
+} from "lucide-react";
+
+interface RepairPageProps {
+  repository: Repository | null;
+}
+
+export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
+  const [proposal, setProposal] = useState<RepairProposal | null>(null);
+  const [verification, setVerification] = useState<VerificationRun | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [diagnoses, setDiagnoses] = useState<FailureDiagnosis[]>([]);
+
+  useEffect(() => {
+    if (repository) {
+      loadData();
+    }
+  }, [repository]);
+
+  const loadData = async () => {
+    if (!repository) return;
+    try {
+      const execs = await api.getExecutions(repository.id);
+      if (execs.length > 0) {
+        const diagList = await api.getDiagnoses(execs[0].id);
+        setDiagnoses(diagList);
+      }
+    } catch {
+      setDiagnoses([]);
+    }
+  };
+
+  const handleProposeRepair = async () => {
+    if (!diagnoses.length) return;
+    setLoading(true);
+    try {
+      const p = await api.proposeRepair(diagnoses[0].id);
+      setProposal(p);
+    } catch (err: any) {
+      alert(`Repair proposal error: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleApproveRepair = async (approved: boolean) => {
+    if (!proposal) return;
+    setLoading(true);
+    try {
+      const updated = await api.approveRepair(proposal.id, approved, true);
+      setProposal(updated);
+      if (approved) {
+        // Automatically trigger independent verification
+        const vRun = await api.verifyRepair(proposal.id);
+        setVerification(vRun);
+      }
+    } catch (err: any) {
+      alert(`Approval error: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRunVerification = async () => {
+    if (!proposal) return;
+    setLoading(true);
+    try {
+      const vRun = await api.verifyRepair(proposal.id);
+      setVerification(vRun);
+    } catch (err: any) {
+      alert(`Verification failed: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (!repository) {
+    return (
+      <div className="p-8 text-center text-slate-500 rounded-xl border border-border bg-surface">
+        Please select a repository to view repair and self-healing controls.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Top Header */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border">
+        <div>
+          <div className="flex items-center gap-2 mb-1">
+            <span className="text-xs font-mono uppercase tracking-wider text-accent-400">Agents 6 & 7: Self-Healing & Verification</span>
+            <span className="text-slate-500">•</span>
+            <span className="text-xs text-slate-400">Isolated Workspace Patching</span>
+          </div>
+          <h2 className="text-xl font-bold text-white tracking-tight">Autonomous Repair & Independent Verification</h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Generates minimal non-destructive unified diff patches, requests human or automated review, and re-runs regression suites.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          {!proposal && diagnoses.length > 0 && (
+            <button
+              onClick={handleProposeRepair}
+              disabled={loading}
+              className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 font-semibold text-xs shadow-md shadow-cyan-950 transition-all disabled:opacity-50"
+            >
+              {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span>Propose Self-Healing Patch</span>
+            </button>
+          )}
+
+          {proposal && (
+            <button
+              onClick={handleRunVerification}
+              disabled={loading}
+              className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs shadow-md shadow-emerald-950 transition-all disabled:opacity-50"
+            >
+              {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+              <span>Verify Repair Execution</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {proposal ? (
+        <div className="space-y-6">
+          {/* Patch Overview Banner */}
+          <div className="rounded-xl border border-border bg-surface p-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs uppercase font-mono px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-500/30">
+                    {proposal.repair_category}
+                  </span>
+                  <span className="text-xs font-mono text-slate-300 font-semibold">{proposal.target_file}</span>
+                </div>
+                <h3 className="text-sm font-bold text-white mt-2">{proposal.rationale}</h3>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <StatusBadge status={proposal.status} size="md" />
+                {proposal.status === "AWAITING_APPROVAL" && (
+                  <>
+                    <button
+                      onClick={() => handleApproveRepair(true)}
+                      disabled={loading}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold shadow-sm"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Approve & Apply</span>
+                    </button>
+                    <button
+                      onClick={() => handleApproveRepair(false)}
+                      disabled={loading}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-xs font-semibold"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Reject</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Unified Diff Viewer */}
+            <div className="mt-4">
+              <DiffViewer diffText={proposal.unified_diff} maxHeight="380px" />
+            </div>
+          </div>
+
+          {/* Verification Results Panel */}
+          {verification && (
+            <div className="rounded-xl border border-border bg-surface p-5 space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b border-border">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                  <h3 className="text-sm font-bold text-white">Independent Verification Verdict</h3>
+                </div>
+                <StatusBadge status={verification.status} size="lg" />
+              </div>
+
+              {/* Pre vs Post Comparison Table */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
+                <div className="p-3 rounded-lg bg-[#05080f] border border-border">
+                  <span className="text-slate-500 block uppercase mb-1">Pre-Repair Outcome</span>
+                  <div className="flex items-center gap-1.5 text-rose-400 font-bold text-sm">
+                    <XCircle className="w-4 h-4" /> {verification.pre_repair_status}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-[#05080f] border border-border">
+                  <span className="text-slate-500 block uppercase mb-1">Post-Repair Outcome</span>
+                  <div className="flex items-center gap-1.5 text-emerald-400 font-bold text-sm">
+                    <CheckCircle2 className="w-4 h-4" /> {verification.post_repair_status}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-[#05080f] border border-border">
+                  <span className="text-slate-500 block uppercase mb-1">Regression Suite Check</span>
+                  <div className="flex items-center gap-1.5 text-cyan-400 font-bold text-sm">
+                    {verification.regression_detected ? (
+                      <span className="text-rose-400 flex items-center gap-1">
+                        <AlertTriangle className="w-4 h-4" /> Regressions Found
+                      </span>
+                    ) : (
+                      <span className="text-emerald-400 flex items-center gap-1">
+                        <CheckCircle2 className="w-4 h-4" /> Clean (0 Regressions)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-surface-raised border border-border text-xs text-slate-300">
+                <span className="text-slate-400 font-semibold block mb-0.5">Verification Evidence:</span>
+                <p className="text-slate-200">{verification.final_recommendation}</p>
+                <div className="mt-2 text-[11px] font-mono text-slate-400 flex gap-4">
+                  <span>Tests Passed: {verification.verification_evidence?.passed_tests}</span>
+                  <span>Duration: {verification.verification_evidence?.duration_seconds}s</span>
+                  <span>Line Coverage: {verification.verification_evidence?.line_coverage_pct}%</span>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="rounded-xl border border-dashed border-border p-12 text-center bg-surface/50">
+          <ShieldCheck className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+          <h3 className="text-sm font-semibold text-slate-300">No Active Repair Proposals</h3>
+          <p className="text-xs text-slate-500 max-w-md mx-auto mt-1 mb-4">
+            When failure diagnosis uncovers a potential application defect or miscalibrated test assertion, the Repair Agent synthesizes unified diff patches.
+          </p>
+          {diagnoses.length > 0 && (
+            <button
+              onClick={handleProposeRepair}
+              disabled={loading}
+              className="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 text-xs font-semibold shadow-md shadow-cyan-950"
+            >
+              {loading ? "Synthesizing..." : "Synthesize Self-Healing Patch"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
