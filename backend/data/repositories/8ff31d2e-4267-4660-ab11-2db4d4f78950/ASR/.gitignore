@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.streamlit/
+*.log
+*.mp3
+*.wav
+*.m4a
+outputs/*
+!outputs/.gitkeep
+.cache/
+models/
+*.bin
+*.safetensors
