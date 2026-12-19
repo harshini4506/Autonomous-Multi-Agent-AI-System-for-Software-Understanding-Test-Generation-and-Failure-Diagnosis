@@ -15,6 +15,7 @@ from backend.app.security.sandbox import SecuritySandbox
 from backend.app.llm.adapter import LLMAdapter
 from backend.app.benchmarking.mutator import MutationEngine
 from backend.app.benchmarking.metrics import BenchmarkMetrics
+from backend.app.agents.planning import AIPlanningAgent
 
 @pytest.mark.asyncio
 async def test_database_initialization():
@@ -47,6 +48,64 @@ def test_benchmark_metrics_calculations():
 
     repair_rate = BenchmarkMetrics.calculate_repair_success_rate(5, 4)
     assert repair_rate == 80.0
+
+def test_frontend_test_plan_covers_semantics_and_declared_boundaries():
+    agent = AIPlanningAgent()
+    scenarios = agent._expand_inventory_plan(
+        [{
+            "name": "Page Login",
+            "target_file": "src/Login.tsx",
+            "category": "frontend_page",
+            "page": "Login",
+            "fields": [
+                {
+                    "name": "name",
+                    "type": "text",
+                    "constraints": {"required": True, "min_length": "3", "max_length": "8"},
+                },
+                {
+                    "name": "email",
+                    "type": "email",
+                    "constraints": {"required": True, "pattern": "[^@]+@[^@]+"},
+                },
+                {
+                    "name": "age",
+                    "type": "number",
+                    "constraints": {"min": "18", "max": "65"},
+                },
+            ],
+        }],
+        [],
+    )
+    titles = {scenario["title"] for scenario in scenarios}
+
+    assert "Login field name rejects digits" in titles
+    assert "Login field name rejects punctuation" in titles
+    assert "Login field email rejects missing @" in titles
+    assert "Login field email rejects missing domain" in titles
+    assert "Login field email accepts a value matching its pattern" in titles
+    assert "Login field name tests one below minimum length 3" in titles
+    assert "Login field name tests exact maximum length 8" in titles
+    assert "Login field age tests just below minimum 18" in titles
+    assert "Login field age tests exact maximum 65" in titles
+    assert "Login field email safely handles markup-like input" in titles
+
+def test_api_functionality_is_not_duplicated_as_generic_scenarios():
+    scenarios = AIPlanningAgent()._expand_inventory_plan(
+        [{
+            "name": "API GET /users",
+            "target_file": "app/main.py",
+            "category": "api",
+        }],
+        [{
+            "method": "GET",
+            "path": "/users",
+            "file": "app/main.py",
+        }],
+    )
+
+    assert len(scenarios) == 5
+    assert all(scenario["target_functionality"] == "API GET /users" for scenario in scenarios)
 
 @pytest.mark.asyncio
 async def test_llm_deterministic_fallback():

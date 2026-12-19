@@ -28,7 +28,7 @@ The backend implements seven specialized, decoupled agents operating across a co
 [Agent 1: Repository Understanding Agent] ──▶ Builds Knowledge Graph & RAG Chunks
         │
         ▼
-[Agent 2: AI Planning Agent]              ──▶ Formulates Positive, Boundary, Negative & API Strategy
+[Agent 2: AI Planning Agent]              ──▶ Builds positive, negative, and boundary checks from discovered fields and constraints
         │
         ▼
 [Agent 3: Test Generation Agent]          ──▶ Generates Pytest/HTTPX Suites (AST Syntax Validated)

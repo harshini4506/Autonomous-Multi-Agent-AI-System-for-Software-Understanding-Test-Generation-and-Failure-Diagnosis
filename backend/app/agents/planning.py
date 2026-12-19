@@ -179,6 +179,8 @@ class AIPlanningAgent(BaseAgent):
             counter += 1
 
         for functionality in funcs:
+            if functionality.get("category") == "api":
+                continue
             target = functionality.get("name", "Detected functionality")
             file = functionality.get("target_file", "main.py")
             refs = [{"file": file}]
@@ -194,25 +196,102 @@ class AIPlanningAgent(BaseAgent):
                     field_type = field.get("type", "text")
                     constraints = field.get("constraints", {})
                     field_target = f"{page} field {name}"
-                    add(f"{field_target} accepts valid input", "functional", "high", field_target, file,
-                        f"Enter a valid {field_type} value in {name}.", "Page is loaded.",
-                        "The field accepts valid input and the form remains usable.", refs)
-                    add(f"{field_target} rejects empty input", "negative", "high", field_target, file,
-                        "Submit the field empty.", "Page is loaded.",
-                        "Required fields show a validation message and invalid submission is blocked.", refs)
-                    add(f"{field_target} enforces its data type", "negative", "medium", field_target, file,
-                        f"Enter a value incompatible with type {field_type}.", "Page is loaded.",
-                        "The field rejects or validates incompatible input.", refs)
+                    semantic = name.lower().replace("-", "_")
+                    if field_type.lower() == "email" or "email" in semantic:
+                        valid_values = ["person@example.com"]
+                        invalid_values = [
+                            ("missing @", "person.example.com"),
+                            ("missing local part", "@example.com"),
+                            ("missing domain", "person@"),
+                            ("embedded whitespace", "person @example.com"),
+                        ]
+                    elif "name" in semantic:
+                        valid_values = ["Alex"]
+                        invalid_values = [
+                            ("digits", "Alex2"),
+                            ("punctuation", "Alex!"),
+                        ]
+                    elif field_type.lower() in {"number", "range"}:
+                        valid_values = ["1"]
+                        invalid_values = [("non-numeric text", "not-a-number")]
+                    elif field_type.lower() in {"checkbox", "radio"}:
+                        valid_values = ["checked"]
+                        invalid_values = [("missing selection", "unchecked")]
+                    elif field_type.lower() == "select":
+                        valid_values = ["first declared option"]
+                        invalid_values = [("unknown option", "not-a-declared-option")]
+                    else:
+                        valid_values = ["Valid text"]
+                        invalid_values = [
+                            ("whitespace-only input", "   "),
+                        ]
+
+                    for label, value in enumerate(valid_values, start=1):
+                        add(f"{field_target} accepts valid value {label}", "functional", "high", field_target, file,
+                            f"Enter the valid {field_type} value {value!r} in {name}.", "Page is loaded.",
+                            "The field accepts valid input and the form remains usable.", refs)
+                    if constraints.get("required"):
+                        invalid_values.append(("empty required value", ""))
+                    else:
+                        add(f"{field_target} permits an empty optional value", "functional", "medium", field_target, file,
+                            "Leave the optional field empty and submit the form.", "Page is loaded.",
+                            "The optional field does not block an otherwise valid submission.", refs)
+
+                    for label, value in invalid_values:
+                        add(f"{field_target} rejects {label}", "negative", "high", field_target, file,
+                            f"Enter {value!r} ({label}) in {name}.", "Page is loaded.",
+                            f"The field rejects or reports the invalid {label} value and prevents invalid submission.", refs)
+
                     for key, value in constraints.items():
                         if key == "required":
                             continue
-                        add(f"{field_target} enforces {key}={value}", "boundary", "high", field_target, file,
-                            f"Test the declared {key} constraint with boundary and invalid values.",
-                            "Page is loaded.",
-                            f"The {key} constraint is enforced.", refs)
-                    add(f"{field_target} rejects unsafe input", "negative", "medium", field_target, file,
-                        "Enter script, markup, and injection-like payloads.", "Page is loaded.",
-                        "Unsafe input is escaped or rejected without executing.", refs)
+                        if key in {"min_length", "max_length", "maxlength"}:
+                            try:
+                                bound = int(value)
+                            except (TypeError, ValueError):
+                                continue
+                            if key == "min_length":
+                                boundary_values = [
+                                    (f"one below minimum length {bound}", "x" * max(0, bound - 1), "negative"),
+                                    (f"exact minimum length {bound}", "x" * bound, "boundary"),
+                                    (f"one above minimum length {bound}", "x" * (bound + 1), "boundary"),
+                                ]
+                            else:
+                                boundary_values = [
+                                    (f"one below maximum length {bound}", "x" * max(0, bound - 1), "boundary"),
+                                    (f"exact maximum length {bound}", "x" * bound, "boundary"),
+                                    (f"one above maximum length {bound}", "x" * (bound + 1), "negative"),
+                                ]
+                            for label, value_at_boundary, category in boundary_values:
+                                add(f"{field_target} tests {label}", category, "high", field_target, file,
+                                    f"Submit a value of length {len(value_at_boundary)} against the declared {key}={bound} constraint.",
+                                    "Page is loaded.",
+                                    f"The declared {key} boundary is handled correctly at {label}.", refs)
+                        elif key in {"min", "max"}:
+                            try:
+                                bound = float(value)
+                            except (TypeError, ValueError):
+                                continue
+                            step = 1 if bound.is_integer() else 0.1
+                            for label, boundary_value, category in [
+                                (f"just below {key}imum {bound:g}", bound - step, "negative" if key == "min" else "boundary"),
+                                (f"exact {key}imum {bound:g}", bound, "boundary"),
+                                (f"just above {key}imum {bound:g}", bound + step, "boundary" if key == "min" else "negative"),
+                            ]:
+                                add(f"{field_target} tests {label}", category, "high", field_target, file,
+                                    f"Submit numeric value {boundary_value:g} against the declared {key}={value} constraint.",
+                                    "Page is loaded.",
+                                    f"The declared numeric {key} boundary is handled correctly.", refs)
+                        elif key == "pattern":
+                            add(f"{field_target} accepts a value matching its pattern", "functional", "high", field_target, file,
+                                f"Submit a value matching the declared pattern {value!r}.", "Page is loaded.",
+                                "The matching value is accepted.", refs)
+                            add(f"{field_target} rejects a value that violates its pattern", "negative", "high", field_target, file,
+                                f"Submit a value that does not match the declared pattern {value!r}.", "Page is loaded.",
+                                "The mismatching value is rejected or reported.", refs)
+                    add(f"{field_target} safely handles markup-like input", "negative", "medium", field_target, file,
+                        "Enter markup and script-like text.", "Page is loaded.",
+                        "Input is rendered as text or rejected; it is never executed as markup or script.", refs)
                 continue
 
             add(f"{target} standard behavior", "functional", "high", target, file,
