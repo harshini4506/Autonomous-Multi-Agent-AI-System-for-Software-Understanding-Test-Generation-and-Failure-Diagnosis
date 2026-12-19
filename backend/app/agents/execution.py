@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
 from backend.app.config import settings
-from backend.app.database.models import Repository, TestCase, TestExecution, TestResult
+from backend.app.database.models import Repository, TestCase, TestExecution, TestPlan, TestResult
 from backend.app.security.sandbox import SecuritySandbox
 
 class TestExecutionAgent(BaseAgent):
@@ -40,9 +40,9 @@ class TestExecutionAgent(BaseAgent):
 
         # 2. Write generated tests into workspace
         if selected_test_cases is None:
-            stmt = select(TestCase).where(TestCase.repository_id == repository.id, TestCase.is_approved == True)
-            res = await session.execute(stmt)
-            selected_test_cases = list(res.scalars().all())
+            selected_test_cases = await self._load_approved_test_cases(
+                session, repository.id
+            )
 
         test_dir = workspace_dir / "tests"
         test_dir.mkdir(parents=True, exist_ok=True)
@@ -215,6 +215,41 @@ class TestExecutionAgent(BaseAgent):
         )
 
         return execution
+
+    @staticmethod
+    async def _load_approved_test_cases(
+        session: AsyncSession,
+        repository_id: str,
+    ) -> List[TestCase]:
+        latest_plan_stmt = (
+            select(TestPlan.id)
+            .where(TestPlan.repository_id == repository_id)
+            .order_by(TestPlan.created_at.desc(), TestPlan.id.desc())
+            .limit(1)
+        )
+        latest_plan_result = await session.execute(latest_plan_stmt)
+        latest_plan_id = latest_plan_result.scalar_one_or_none()
+
+        statement = select(TestCase).where(
+            TestCase.repository_id == repository_id,
+            TestCase.is_approved.is_(True),
+        )
+        if latest_plan_id is None:
+            statement = statement.where(TestCase.test_plan_id.is_(None))
+        else:
+            statement = statement.where(TestCase.test_plan_id == latest_plan_id)
+
+        statement = statement.order_by(TestCase.created_at.desc(), TestCase.id.desc())
+        result = await session.execute(statement)
+        unique_cases: List[TestCase] = []
+        seen_paths = set()
+        for case in result.scalars().all():
+            path = case.file_path or case.id
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            unique_cases.append(case)
+        return unique_cases
 
     def _extract_stack_trace(self, logs: str, test_name: str) -> str:
         lines = logs.splitlines()

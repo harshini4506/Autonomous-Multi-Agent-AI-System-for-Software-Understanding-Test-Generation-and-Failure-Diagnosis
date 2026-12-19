@@ -3,6 +3,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Dict, Any, List
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
 from backend.app.database.models import Repository, TestPlan, TestCase
@@ -17,8 +18,22 @@ class TestGenerationAgent(BaseAgent):
         )
 
     async def run(self, session: AsyncSession, repository: Repository, test_plan: TestPlan) -> List[TestCase]:
+        existing_stmt = select(TestCase).where(TestCase.test_plan_id == test_plan.id)
+        existing_result = await session.execute(existing_stmt)
+        cases_by_file_path = {
+            case.file_path: case for case in existing_result.scalars().all()
+        }
         generated_cases: List[TestCase] = []
         for scenario in test_plan.scenarios or []:
+            file_path = (
+                f"tests/generated/test_"
+                f"{scenario.get('id', 'suite').lower().replace('-', '_')}.py"
+            )
+            existing_case = cases_by_file_path.get(file_path)
+            if existing_case:
+                generated_cases.append(existing_case)
+                continue
+
             target_fn = scenario.get("target_functionality", "")
             target_file = scenario.get("target_file", "")
             results = await CodeRetriever.search(
@@ -44,12 +59,13 @@ class TestGenerationAgent(BaseAgent):
                 preconditions=scenario.get("preconditions", ""),
                 expected_outcome=scenario.get("expected_outcome", ""),
                 generated_code=code,
-                file_path=f"tests/generated/test_{scenario.get('id', 'suite').lower().replace('-', '_')}.py",
+                file_path=file_path,
                 syntax_valid=valid,
                 syntax_error=error,
                 is_approved=True,
             )
             session.add(case)
+            cases_by_file_path[file_path] = case
             generated_cases.append(case)
 
         repository.status = "GENERATED"

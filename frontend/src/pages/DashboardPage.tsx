@@ -1,14 +1,22 @@
-import React from "react";
-import { Repository, TestExecution, TestCase, RepairProposal, VerificationRun } from "../types/api";
+import React, { useEffect, useState } from "react";
+import {
+  Repository,
+  RepositoryAnalysis,
+  TestExecution,
+  TestCase,
+} from "../types/api";
+import { api } from "../services/api";
 import { StatusBadge } from "../components/StatusBadge";
 import {
-  FolderGit2, FlaskConical, CheckCircle2, XCircle,
-  ShieldCheck, Activity, Cpu, ArrowUpRight, TrendingUp
+  Activity,
+  AlertTriangle,
+  Code2,
+  FlaskConical,
+  FolderGit2,
+  PlayCircle,
+  Server,
+  TrendingUp,
 } from "lucide-react";
-import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
-  PieChart, Pie, Cell, LineChart, Line, CartesianGrid
-} from "recharts";
 
 interface DashboardPageProps {
   repositories: Repository[];
@@ -19,6 +27,31 @@ interface DashboardPageProps {
   onRunPipeline: () => void;
 }
 
+interface MetricCardProps {
+  label: string;
+  value: string | number;
+  detail: string;
+  icon: React.ReactNode;
+  accent: string;
+}
+
+const MetricCard: React.FC<MetricCardProps> = ({
+  label,
+  value,
+  detail,
+  icon,
+  accent,
+}) => (
+  <div className="rounded-xl border border-border bg-surface p-4">
+    <div className="flex items-center justify-between text-slate-400 mb-2">
+      <span className="text-xs font-medium">{label}</span>
+      {icon}
+    </div>
+    <div className={`text-2xl font-bold font-mono ${accent}`}>{value}</div>
+    <p className="text-[11px] text-slate-500 mt-1">{detail}</p>
+  </div>
+);
+
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   repositories,
   selectedRepo,
@@ -27,225 +60,329 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onNavigate,
   onRunPipeline,
 }) => {
+  const [analysis, setAnalysis] = useState<RepositoryAnalysis | null>(null);
+  const [analysisError, setAnalysisError] = useState("");
+  const repoId = selectedRepo?.id;
   const latestExec = executions[0];
-  const passedTests = latestExec ? latestExec.passed_tests : tests.length > 0 ? tests.length - 1 : 0;
-  const failedTests = latestExec ? latestExec.failed_tests : tests.length > 0 ? 1 : 0;
-  const coveragePct = latestExec ? latestExec.line_coverage_pct : 86.5;
+  const validTests = tests.filter((test) => test.syntax_valid).length;
+  const failedResults =
+    latestExec?.results.filter((result) =>
+      ["FAILED", "ERROR"].includes(result.status),
+    ) ?? [];
+  const testCategories = tests.reduce<Record<string, number>>((counts, test) => {
+    counts[test.category] = (counts[test.category] ?? 0) + 1;
+    return counts;
+  }, {});
 
-  const stageData = [
-    { name: "Analysis", duration: 1.8, status: "Done" },
-    { name: "Planning", duration: 1.2, status: "Done" },
-    { name: "Generation", duration: 2.1, status: "Done" },
-    { name: "Execution", duration: 3.4, status: "Done" },
-    { name: "Diagnosis", duration: 0.9, status: "Done" },
-    { name: "Repair", duration: 1.1, status: "Done" },
-    { name: "Verification", duration: 2.8, status: "Done" },
-  ];
+  useEffect(() => {
+    let active = true;
+    setAnalysis(null);
+    setAnalysisError("");
 
-  const taxonomyData = [
-    { name: "App Defect", count: 45, color: "#ef4444" },
-    { name: "Incorrect Test", count: 25, color: "#f59e0b" },
-    { name: "Env Failure", count: 12, color: "#3b82f6" },
-    { name: "Data Issue", count: 10, color: "#8b5cf6" },
-    { name: "Flaky Test", count: 8, color: "#06b6d4" },
-  ];
+    if (!repoId) return () => {
+      active = false;
+    };
+
+    api
+      .getAnalysis(repoId)
+      .then((result) => {
+        if (active) setAnalysis(result);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAnalysisError(
+            error instanceof Error ? error.message : "Unable to load project analysis.",
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [repoId]);
+
+  const passRate =
+    latestExec && latestExec.total_tests > 0
+      ? `${Math.round((latestExec.passed_tests / latestExec.total_tests) * 100)}%`
+      : "—";
 
   return (
     <div className="space-y-6">
-      {/* Top Banner */}
-      <div className="rounded-2xl border border-border bg-gradient-to-r from-surface to-[#0e1726] p-6 shadow-xl relative overflow-hidden">
-        <div className="absolute right-0 top-0 w-96 h-96 bg-primary-500/5 rounded-full blur-3xl pointer-events-none" />
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 relative z-10">
+      <section className="rounded-2xl border border-border bg-gradient-to-r from-surface to-[#0e1726] p-6 shadow-xl">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 mb-1">
-              <span className="text-xs font-mono uppercase tracking-wider text-primary-400">Autonomous Test Engine</span>
-              <span className="text-slate-500">•</span>
-              <span className="text-xs text-slate-400">Self-Healing Active</span>
+            <div className="flex items-center gap-2 mb-2">
+              <span className="text-xs font-mono uppercase tracking-wider text-primary-400">
+                Application Overview
+              </span>
+              {selectedRepo && <StatusBadge status={selectedRepo.status} size="sm" />}
             </div>
             <h2 className="text-2xl font-bold text-white tracking-tight">
-              {selectedRepo ? selectedRepo.name : "Select a Repository"}
+              {selectedRepo?.name ?? "Select a project"}
             </h2>
-            <p className="text-xs text-slate-400 mt-1 max-w-xl">
-              End-to-end multi-agent orchestration for AST analysis, semantic code retrieval, executable test generation, failure diagnosis, and verified self-healing.
+            <p className="text-sm text-slate-400 mt-2 max-w-2xl">
+              {selectedRepo
+                ? selectedRepo.description || "Project inventory and latest test health."
+                : "Choose a repository to see its source inventory, analysis, and test results."}
             </p>
+            {selectedRepo && (
+              <div className="flex flex-wrap gap-2 mt-3 text-[11px]">
+                <span className="rounded border border-border bg-surface-raised px-2 py-1 text-slate-300">
+                  {selectedRepo.primary_language || "Language not detected"}
+                </span>
+                {(selectedRepo.detected_frameworks ?? []).map((framework) => (
+                  <span
+                    key={framework}
+                    className="rounded border border-border bg-surface-raised px-2 py-1 text-slate-300"
+                  >
+                    {framework}
+                  </span>
+                ))}
+                <span className="rounded border border-border bg-surface-raised px-2 py-1 text-slate-400">
+                  {repositories.length} {repositories.length === 1 ? "project" : "projects"} in workspace
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => onNavigate("research")}
-              className="px-3.5 py-2 rounded-lg border border-border hover:bg-surface-raised text-xs font-medium text-slate-300 transition-colors"
+              onClick={() => onNavigate("explorer")}
+              disabled={!selectedRepo}
+              className="px-3.5 py-2 rounded-lg border border-border hover:bg-surface-raised text-xs font-medium text-slate-300 transition-colors disabled:opacity-50"
             >
-              Benchmark Comparison
+              Browse Project
             </button>
             <button
               onClick={onRunPipeline}
-              className="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 text-xs font-semibold shadow-lg shadow-cyan-950 transition-all flex items-center gap-2"
+              disabled={!selectedRepo}
+              className="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 text-xs font-semibold shadow-lg shadow-cyan-950 transition-all flex items-center gap-2 disabled:opacity-50"
             >
-              <Activity className="w-3.5 h-3.5" />
-              <span>Run Pipeline</span>
+              <PlayCircle className="w-3.5 h-3.5" />
+              <span>Analyze & Test</span>
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* KPI Cards Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="rounded-xl border border-border bg-surface p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-xs font-medium">Repositories</span>
-            <FolderGit2 className="w-4 h-4 text-blue-400" />
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+        <MetricCard
+          label="Source Files"
+          value={selectedRepo?.total_files ?? "—"}
+          detail={
+            selectedRepo
+              ? `${selectedRepo.total_lines_of_code.toLocaleString()} lines analyzed`
+              : "Select a project"
+          }
+          icon={<FolderGit2 className="w-4 h-4 text-blue-400" />}
+          accent="text-white"
+        />
+        <MetricCard
+          label="Detected APIs"
+          value={analysis?.detected_apis.length ?? "—"}
+          detail="Routes found in the selected project"
+          icon={<Server className="w-4 h-4 text-violet-400" />}
+          accent="text-violet-300"
+        />
+        <MetricCard
+          label="Generated Test Cases"
+          value={tests.length}
+          detail={`${validTests} syntax-valid · ${tests.length - validTests} invalid`}
+          icon={<FlaskConical className="w-4 h-4 text-primary-400" />}
+          accent="text-white"
+        />
+        <MetricCard
+          label="Latest Run Pass Rate"
+          value={passRate}
+          detail={
+            latestExec
+              ? `${latestExec.passed_tests} passed · ${latestExec.failed_tests} failed · ${latestExec.errored_tests} errors`
+              : "No test execution recorded"
+          }
+          icon={<Activity className="w-4 h-4 text-emerald-400" />}
+          accent="text-emerald-300"
+        />
+        <MetricCard
+          label="Latest Line Coverage"
+          value={latestExec ? `${latestExec.line_coverage_pct}%` : "—"}
+          detail={
+            latestExec
+              ? `Measured in the latest run · ${latestExec.duration_seconds}s`
+              : "Run tests to measure coverage"
+          }
+          icon={<TrendingUp className="w-4 h-4 text-cyan-400" />}
+          accent="text-cyan-300"
+        />
+      </section>
+
+      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div className="rounded-xl border border-border bg-surface p-5">
+          <div className="flex items-center gap-2 mb-4">
+            <Code2 className="w-4 h-4 text-primary-400" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-200">What We Found</h3>
+              <p className="text-xs text-slate-500">Analysis results for this application</p>
+            </div>
           </div>
-          <div>
-            <div className="text-2xl font-bold text-white font-mono">{repositories.length}</div>
-            <p className="text-[11px] text-slate-500 mt-0.5">Active under analysis</p>
-          </div>
+
+          {!analysis && (
+            <p className="text-sm text-slate-400">
+              {analysisError
+                ? `Project analysis is not available: ${analysisError}`
+                : "Loading project analysis…"}
+            </p>
+          )}
+          {analysis && (
+            <div className="space-y-4">
+              <p className="text-sm text-slate-300">
+                {analysis.architecture_summary || analysis.overview}
+              </p>
+              <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                  Key functionality ({analysis.detected_functionalities.length})
+                </h4>
+                {analysis.detected_functionalities.length ? (
+                  <ul className="space-y-2">
+                    {analysis.detected_functionalities.slice(0, 5).map((item, index) => (
+                      <li key={`${item.target_file}-${item.name}-${index}`} className="text-xs">
+                        <span className="text-slate-200">{item.name}</span>
+                        <span className="text-slate-500"> — {item.description}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-slate-500">No functionality was identified yet.</p>
+                )}
+              </div>
+              <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                  API routes ({analysis.detected_apis.length})
+                </h4>
+                {analysis.detected_apis.length ? (
+                  <ul className="space-y-1">
+                    {analysis.detected_apis.slice(0, 5).map((route, index) => (
+                      <li key={`${route.method}-${route.path}-${index}`} className="text-xs font-mono text-cyan-300">
+                        {route.method} {route.path}
+                        <span className="text-slate-500"> · {route.handler}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-slate-500">No API routes detected.</p>
+                )}
+              </div>
+              {analysis.uncertainty_warnings.length > 0 && (
+                <div className="rounded-lg border border-amber-500/20 bg-amber-950/20 p-3">
+                  <h4 className="flex items-center gap-2 text-xs font-semibold text-amber-300 mb-2">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Analysis warnings ({analysis.uncertainty_warnings.length})
+                  </h4>
+                  <ul className="space-y-1">
+                    {analysis.uncertainty_warnings.slice(0, 3).map((warning, index) => (
+                      <li key={`${index}-${warning}`} className="text-xs text-amber-100/70">
+                        {warning}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        <div className="rounded-xl border border-border bg-surface p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-xs font-medium">Generated Tests</span>
-            <FlaskConical className="w-4 h-4 text-primary-400" />
-          </div>
-          <div>
-            <div className="text-2xl font-bold text-white font-mono">{tests.length || 4}</div>
-            <p className="text-[11px] text-emerald-400 mt-0.5">100% AST Syntax Valid</p>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-border bg-surface p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-xs font-medium">Tests Passed</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div>
-            <div className="text-2xl font-bold text-emerald-300 font-mono">{passedTests}</div>
-            <p className="text-[11px] text-slate-500 mt-0.5">Across test executions</p>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-border bg-surface p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-xs font-medium">Self-Healing Fixes</span>
-            <ShieldCheck className="w-4 h-4 text-accent-400" />
-          </div>
-          <div>
-            <div className="text-2xl font-bold text-accent-300 font-mono">100%</div>
-            <p className="text-[11px] text-emerald-400 mt-0.5">Verified 0 Regressions</p>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-border bg-surface p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-xs font-medium">Line Coverage</span>
-            <TrendingUp className="w-4 h-4 text-cyan-400" />
-          </div>
-          <div>
-            <div className="text-2xl font-bold text-cyan-300 font-mono">{coveragePct}%</div>
-            <p className="text-[11px] text-slate-500 mt-0.5">Calculated with Coverage.py</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Analytics Charts Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Pipeline Stage Latency Chart */}
-        <div className="lg:col-span-2 rounded-xl border border-border bg-surface p-5">
+        <div className="rounded-xl border border-border bg-surface p-5">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-sm font-semibold text-slate-200">Multi-Agent Workflow Duration</h3>
-              <p className="text-xs text-slate-500">Execution time per agent stage (seconds)</p>
+              <h3 className="text-sm font-semibold text-slate-200">Latest Test Run</h3>
+              <p className="text-xs text-slate-500">Actual results from the most recent execution</p>
             </div>
-            <span className="text-xs font-mono text-primary-400 bg-primary-950 px-2.5 py-1 rounded border border-primary-500/30">
-              Total: ~13.2s
-            </span>
+            {latestExec && <StatusBadge status={latestExec.status} size="sm" />}
           </div>
 
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={stageData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                <XAxis dataKey="name" stroke="#64748b" fontSize={11} />
-                <YAxis stroke="#64748b" fontSize={11} unit="s" />
-                <Tooltip
-                  contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", borderRadius: "8px", fontSize: "12px" }}
-                />
-                <Bar dataKey="duration" fill="#06b6d4" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Failure Taxonomy Breakdown */}
-        <div className="rounded-xl border border-border bg-surface p-5 flex flex-col justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-200">Failure Diagnosis Taxonomy</h3>
-            <p className="text-xs text-slate-500 mb-4">Distribution across 6 root-cause classifications</p>
-
-            <div className="h-44 w-full flex items-center justify-center">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={taxonomyData}
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={45}
-                    outerRadius={65}
-                    paddingAngle={4}
-                    dataKey="count"
-                  >
-                    {taxonomyData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip
-                    contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", borderRadius: "8px", fontSize: "12px" }}
-                  />
-                </PieChart>
-              </ResponsiveContainer>
+          {!latestExec ? (
+            <div className="rounded-lg border border-dashed border-border p-6 text-center">
+              <p className="text-sm text-slate-400">No test run is available for this project.</p>
+              <button
+                onClick={() => onNavigate("execution")}
+                className="mt-3 text-xs text-primary-300 hover:text-primary-200"
+              >
+                Open test execution
+              </button>
             </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 text-[11px] pt-3 border-t border-border">
-            {taxonomyData.map((item) => (
-              <div key={item.name} className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: item.color }} />
-                <span className="text-slate-400 truncate">{item.name}</span>
-                <span className="text-slate-200 font-mono ml-auto">{item.count}%</span>
+          ) : (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {[
+                  ["Passed", latestExec.passed_tests, "text-emerald-300"],
+                  ["Failed", latestExec.failed_tests, "text-rose-300"],
+                  ["Errors", latestExec.errored_tests, "text-amber-300"],
+                  ["Skipped", latestExec.skipped_tests, "text-slate-300"],
+                ].map(([label, count, color]) => (
+                  <div key={label} className="rounded-lg bg-surface-raised p-3">
+                    <p className="text-[11px] text-slate-500">{label}</p>
+                    <p className={`mt-1 text-lg font-mono font-bold ${color}`}>{count}</p>
+                  </div>
+                ))}
               </div>
+
+              {failedResults.length ? (
+                <div>
+                  <h4 className="text-xs font-semibold text-rose-300 mb-2">
+                    Failed or errored cases ({failedResults.length})
+                  </h4>
+                  <ul className="space-y-2 max-h-52 overflow-y-auto">
+                    {failedResults.slice(0, 8).map((result) => (
+                      <li key={result.id} className="rounded-lg border border-rose-500/20 bg-rose-950/10 p-3">
+                        <p className="text-xs font-mono text-slate-200">{result.test_name}</p>
+                        <p className="text-[11px] text-rose-300 mt-1">
+                          {result.error_message || result.status}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-xs text-emerald-300">
+                  No failed or errored test cases in this run.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="rounded-xl border border-border bg-surface p-5">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-200">Generated Test Coverage</h3>
+            <p className="text-xs text-slate-500">Cases grouped by their actual planned category</p>
+          </div>
+          <button
+            onClick={() => onNavigate("generation")}
+            disabled={!tests.length}
+            className="text-xs text-primary-300 hover:text-primary-200 disabled:opacity-50"
+          >
+            View test cases
+          </button>
+        </div>
+        {tests.length ? (
+          <div className="flex flex-wrap gap-2">
+            {Object.entries(testCategories).map(([category, count]) => (
+              <span
+                key={category}
+                className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-slate-300"
+              >
+                <span className="capitalize">{category}</span>
+                <span className="ml-2 font-mono text-white">{count}</span>
+              </span>
             ))}
           </div>
-        </div>
-      </div>
-
-      {/* Recent Pipeline Timeline */}
-      <div className="rounded-xl border border-border bg-surface p-5">
-        <h3 className="text-sm font-semibold text-slate-200 mb-3">Workflow Lifecycle Execution Trail</h3>
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          <div className="p-3.5 rounded-lg bg-surface-raised border border-border">
-            <span className="text-[10px] uppercase font-mono text-slate-500 block mb-1">Step 1: Ingestion</span>
-            <h4 className="text-xs font-semibold text-slate-200">Repository AST & RAG Index</h4>
-            <p className="text-[11px] text-slate-400 mt-1">Chunked files into vector embeddings with symbol graphs.</p>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-surface-raised border border-border">
-            <span className="text-[10px] uppercase font-mono text-slate-500 block mb-1">Step 2: Planning & Code</span>
-            <h4 className="text-xs font-semibold text-slate-200">AI Planning & Pytest Gen</h4>
-            <p className="text-[11px] text-slate-400 mt-1">Positive, negative, boundary, and API contracts synthesized.</p>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-surface-raised border border-border">
-            <span className="text-[10px] uppercase font-mono text-slate-500 block mb-1">Step 3: Sandbox Run</span>
-            <h4 className="text-xs font-semibold text-slate-200">Isolated Subprocess & Coverage</h4>
-            <p className="text-[11px] text-slate-400 mt-1">Captured exit codes, traces, and line coverage in disposable workspace.</p>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-surface-raised border border-border">
-            <span className="text-[10px] uppercase font-mono text-slate-500 block mb-1">Step 4: Self-Healing</span>
-            <h4 className="text-xs font-semibold text-slate-200">Diagnosis, Patch & Verification</h4>
-            <p className="text-[11px] text-slate-400 mt-1">Classified defect, synthesized diff patch, re-ran regression suite.</p>
-          </div>
-        </div>
-      </div>
+        ) : (
+          <p className="text-sm text-slate-400">
+            No test cases have been generated for the latest plan yet.
+          </p>
+        )}
+      </section>
     </div>
   );
 };

@@ -28,9 +28,31 @@ async def generate_tests(repo_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/tests", response_model=List[TestCaseResponse])
 async def list_generated_tests(repo_id: str, db: AsyncSession = Depends(get_db)):
-    stmt = select(TestCase).where(TestCase.repository_id == repo_id).order_by(TestCase.created_at.desc())
+    plan_stmt = (
+        select(TestPlan.id)
+        .where(TestPlan.repository_id == repo_id)
+        .order_by(TestPlan.created_at.desc(), TestPlan.id.desc())
+        .limit(1)
+    )
+    plan_res = await db.execute(plan_stmt)
+    latest_plan_id = plan_res.scalar_one_or_none()
+
+    stmt = select(TestCase).where(TestCase.repository_id == repo_id)
+    if latest_plan_id is None:
+        stmt = stmt.where(TestCase.test_plan_id.is_(None))
+    else:
+        stmt = stmt.where(TestCase.test_plan_id == latest_plan_id)
+    stmt = stmt.order_by(TestCase.created_at.desc(), TestCase.id.desc())
     res = await db.execute(stmt)
-    return list(res.scalars().all())
+    unique_cases = []
+    seen_paths = set()
+    for case in res.scalars().all():
+        path = case.file_path or case.id
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        unique_cases.append(case)
+    return unique_cases
 
 @router.get("/tests/{test_id}", response_model=TestCaseResponse)
 async def get_test_case(repo_id: str, test_id: str, db: AsyncSession = Depends(get_db)):
