@@ -14,27 +14,45 @@ interface GenerationPageProps {
 
 export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNavigateToExec }) => {
   const [tests, setTests] = useState<TestCase[]>([]);
-  const [selectedTest, setSelectedTest] = useState<TestCase | null>(null);
+  const [selectedTestId, setSelectedTestId] = useState<string | null>(null);
+  const [loadedRepositoryId, setLoadedRepositoryId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<{ repositoryId: string; message: string } | null>(null);
 
   useEffect(() => {
-    if (repository) {
-      loadTests();
+    const repositoryId = repository?.id;
+    if (!repositoryId) {
+      return;
     }
-  }, [repository]);
 
-  const loadTests = async () => {
-    if (!repository) return;
-    try {
-      const list = await api.getTests(repository.id);
-      setTests(list);
-      if (list.length > 0 && !selectedTest) {
-        setSelectedTest(list[0]);
-      }
-    } catch {
-      setTests([]);
-    }
-  };
+    let cancelled = false;
+    api.getTests(repositoryId)
+      .then((list) => {
+        if (cancelled) return;
+        setTests(list);
+        setLoadedRepositoryId(repositoryId);
+        setSelectedTestId(list[0]?.id ?? null);
+        setLoadError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setTests([]);
+        setLoadedRepositoryId(repositoryId);
+        setSelectedTestId(null);
+        setLoadError({
+          repositoryId,
+          message: err instanceof Error ? err.message : "Unable to load generated tests.",
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [repository?.id]);
+
+  const visibleTests = loadedRepositoryId === repository?.id ? tests : [];
+  const selectedTest =
+    visibleTests.find((testCase) => testCase.id === selectedTestId) ?? visibleTests[0] ?? null;
 
   const handleGenerateTests = async () => {
     if (!repository) return;
@@ -42,7 +60,9 @@ export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNa
     try {
       const generated = await api.generateTests(repository.id);
       setTests(generated);
-      if (generated.length > 0) setSelectedTest(generated[0]);
+      setLoadedRepositoryId(repository.id);
+      setSelectedTestId(generated[0]?.id ?? null);
+      setLoadError(null);
     } catch (err: any) {
       alert(`Generation failed: ${err.message}`);
     } finally {
@@ -54,8 +74,9 @@ export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNa
     if (!repository) return;
     try {
       const updated = await api.approveTestCase(repository.id, testCase.id, !testCase.is_approved);
-      setTests(tests.map((t) => (t.id === updated.id ? updated : t)));
-      if (selectedTest?.id === updated.id) setSelectedTest(updated);
+      setTests((current) =>
+        current.map((test) => (test.id === updated.id ? updated : test))
+      );
     } catch (err: any) {
       alert(`Approval error: ${err.message}`);
     }
@@ -71,13 +92,21 @@ export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNa
 
   return (
     <div className="space-y-6">
+      {loadError?.repositoryId === repository.id && (
+        <div role="alert" className="rounded-lg border border-red-500/30 bg-red-950/30 p-3 text-xs text-red-300">
+          Could not load generated tests: {loadError.message}
+        </div>
+      )}
+
       {/* Top Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border">
         <div>
           <div className="flex items-center gap-2 mb-1">
             <span className="text-xs font-mono uppercase tracking-wider text-primary-400">Agent 3: Test Generation</span>
             <span className="text-slate-500">•</span>
-            <span className="text-xs text-slate-400">AST Syntax Validated</span>
+            <span className="text-xs text-slate-400">
+              {visibleTests.filter((testCase) => testCase.syntax_valid).length}/{visibleTests.length} tests ready
+            </span>
           </div>
           <h2 className="text-xl font-bold text-white tracking-tight">Executable Test Generation</h2>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -92,27 +121,29 @@ export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNa
             className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 font-semibold text-xs shadow-md shadow-cyan-950 transition-all disabled:opacity-50"
           >
             {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-            <span>{tests.length > 0 ? "Regenerate Test Suite" : "Generate Tests"}</span>
+            <span>{visibleTests.length > 0 ? "Regenerate Test Suite" : "Generate Tests"}</span>
           </button>
         </div>
       </div>
 
-      {tests.length > 0 ? (
+      {visibleTests.length > 0 ? (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Test Case Selection Drawer */}
           <div className="rounded-xl border border-border bg-surface p-4 flex flex-col h-[600px]">
             <div className="flex items-center justify-between pb-3 border-b border-border text-xs font-semibold text-slate-300">
-              <span>Generated Suites ({tests.length})</span>
-              <span className="text-[10px] text-emerald-400 font-mono">100% Valid AST</span>
+              <span>Generated Suites ({visibleTests.length})</span>
+              <span className="text-[10px] text-slate-400 font-mono">
+                {visibleTests.filter((testCase) => testCase.syntax_valid).length}/{visibleTests.length} ready
+              </span>
             </div>
 
             <div className="mt-3 overflow-y-auto space-y-2 flex-1 pr-1">
-              {tests.map((tc) => {
+              {visibleTests.map((tc) => {
                 const isSelected = selectedTest?.id === tc.id;
                 return (
                   <div
                     key={tc.id}
-                    onClick={() => setSelectedTest(tc)}
+                    onClick={() => setSelectedTestId(tc.id)}
                     className={`p-3 rounded-lg border transition-all cursor-pointer ${
                       isSelected
                         ? "bg-surface-raised border-primary-500/50 shadow-sm"
@@ -123,8 +154,13 @@ export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNa
                       <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-500/30">
                         {tc.category}
                       </span>
-                      <span className="text-[10px] font-mono text-emerald-400 flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" /> Valid AST
+                      <span className={`text-[10px] font-mono flex items-center gap-1 ${
+                        tc.syntax_valid ? "text-emerald-400" : "text-amber-400"
+                      }`}>
+                        {tc.syntax_valid
+                          ? <CheckCircle2 className="w-3 h-3" />
+                          : <AlertCircle className="w-3 h-3" />}
+                        {tc.syntax_valid ? "Ready" : "Needs review"}
                       </span>
                     </div>
 
@@ -181,11 +217,29 @@ export const GenerationPage: React.FC<GenerationPageProps> = ({ repository, onNa
               </div>
             )}
 
-            <CodeViewer
-              code={selectedTest?.generated_code || "# Select a test case to view source code"}
-              language="python"
-              maxHeight="480px"
-            />
+            {selectedTest?.generated_code ? (
+              <CodeViewer
+                code={selectedTest.generated_code}
+                language="python"
+                maxHeight="480px"
+              />
+            ) : selectedTest ? (
+              <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-5 text-sm text-amber-200">
+                <h3 className="font-semibold">Test source was not generated</h3>
+                <p className="mt-2 text-xs text-amber-100/80">
+                  {selectedTest.syntax_error || "No generated source is available for this test case."}
+                </p>
+                <p className="mt-2 text-xs text-slate-400">
+                  Add explicit, verifiable checks to the test plan or configure a model provider to generate contract-backed tests.
+                </p>
+              </div>
+            ) : (
+              <CodeViewer
+                code="# Select a test case to view source code"
+                language="python"
+                maxHeight="480px"
+              />
+            )}
           </div>
         </div>
       ) : (
