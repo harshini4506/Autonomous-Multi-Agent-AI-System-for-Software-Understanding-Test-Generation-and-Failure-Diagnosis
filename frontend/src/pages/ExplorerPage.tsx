@@ -1,11 +1,10 @@
-import React, { useState, useEffect } from "react";
+import React, { useCallback, useState, useEffect } from "react";
 import { Repository, RepositoryFile, KnowledgeGraphData, KnowledgeChunk } from "../types/api";
 import { api } from "../services/api";
 import { CodeViewer } from "../components/CodeViewer";
 import { KnowledgeGraphView } from "../components/KnowledgeGraphView";
 import {
-  FileCode, Search, Database, Layers,
-  Network, Eye, RefreshCw, FileText
+  FileCode, Search, Database, Network, RefreshCw
 } from "lucide-react";
 
 interface ExplorerPageProps {
@@ -21,37 +20,22 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
   const [chunks, setChunks] = useState<KnowledgeChunk[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [refreshCount, setRefreshCount] = useState(0);
+  const [loadedKey, setLoadedKey] = useState("");
+  const repositoryId = repository?.id;
+  const requestKey = `${repositoryId ?? ""}:${refreshCount}`;
+  const loading = Boolean(repositoryId && loadedKey !== requestKey);
+  const visibleFiles = loadedKey === requestKey ? files : [];
+  const visibleSelectedFile =
+    loadedKey === requestKey && selectedFile?.repository_id === repositoryId
+      ? selectedFile
+      : null;
+  const visibleGraphData =
+    loadedKey === requestKey ? graphData : { nodes: [], edges: [] };
+  const visibleChunks = loadedKey === requestKey ? chunks : [];
 
-  useEffect(() => {
-    if (repository) {
-      loadData();
-    }
-  }, [repository]);
-
-  const loadData = async () => {
-    if (!repository) return;
-    setLoading(true);
-    try {
-      const [filesList, graph, chunkList] = await Promise.all([
-        api.getFiles(repository.id),
-        api.getKnowledgeGraph(repository.id).catch(() => ({ nodes: [], edges: [] })),
-        api.getChunks(repository.id).catch(() => []),
-      ]);
-      setFiles(filesList);
-      setGraphData(graph);
-      setChunks(chunkList);
-      if (filesList.length > 0 && !selectedFile) {
-        handleSelectFile(filesList[0]);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSelectFile = async (file: RepositoryFile) => {
+  const handleSelectFile = useCallback(async (file: RepositoryFile) => {
     setSelectedFile(file);
     try {
       const fullFile = await api.getFile(file.repository_id, file.id);
@@ -59,7 +43,48 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
     } catch {
       setFileContent("# Could not load file content");
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!repositoryId) return;
+    let cancelled = false;
+    const loadRepositoryData = async () => {
+      try {
+        const [filesList, graph, chunkList] = await Promise.all([
+          api.getFiles(repositoryId),
+          api.getKnowledgeGraph(repositoryId).catch(() => ({ nodes: [], edges: [] })),
+          api.getChunks(repositoryId).catch(() => []),
+        ]);
+        if (cancelled) return;
+        setFiles(filesList);
+        setGraphData(graph);
+        setChunks(chunkList);
+        if (filesList.length > 0) {
+          await handleSelectFile(filesList[0]);
+        } else {
+          setSelectedFile(null);
+          setFileContent("");
+        }
+        if (!cancelled) {
+          setLoadError("");
+          setLoadedKey(`${repositoryId}:${refreshCount}`);
+        }
+      } catch (err: unknown) {
+        if (cancelled) return;
+        setFiles([]);
+        setGraphData({ nodes: [], edges: [] });
+        setChunks([]);
+        setSelectedFile(null);
+        setFileContent("");
+        setLoadError(err instanceof Error ? err.message : "Failed to load repository files");
+        setLoadedKey(`${repositoryId}:${refreshCount}`);
+      }
+    };
+    void loadRepositoryData();
+    return () => {
+      cancelled = true;
+    };
+  }, [repositoryId, refreshCount, handleSelectFile]);
 
   const handleSearchRAG = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,6 +117,19 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setLoadError("");
+              setRefreshCount((count) => count + 1);
+            }}
+            disabled={loading}
+            className="rounded-lg border border-border p-1.5 text-slate-400 transition-colors hover:bg-surface-raised hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-50"
+            title="Refresh repository inventory"
+            aria-label="Refresh repository inventory"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          </button>
           <button
             onClick={() => setTab("code")}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
@@ -133,13 +171,23 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
           {/* File Tree List */}
           <div className="rounded-xl border border-border bg-surface p-4 flex flex-col h-[600px]">
             <div className="flex items-center justify-between pb-3 border-b border-border text-xs font-semibold text-slate-300">
-              <span>Files Inventory ({files.length})</span>
+              <span>Files Inventory ({loading ? "Loading..." : files.length})</span>
               <span className="text-[10px] text-slate-500 font-mono">AST Parsed</span>
             </div>
 
             <div className="mt-3 overflow-y-auto space-y-1 flex-1 pr-1">
-              {files.map((f) => {
-                const isSelected = selectedFile?.id === f.id;
+              {loadError && !loading && (
+                <p className="px-2.5 py-2 text-xs text-rose-300">
+                  Could not load repository files: {loadError}
+                </p>
+              )}
+              {!loading && !loadError && visibleFiles.length === 0 && (
+                <p className="px-2.5 py-2 text-xs text-slate-500">
+                  No indexed files yet. Run the analysis pipeline, then refresh.
+                </p>
+              )}
+              {visibleFiles.map((f) => {
+                const isSelected = visibleSelectedFile?.id === f.id;
                 return (
                   <button
                     key={f.id}
@@ -160,15 +208,15 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
 
           {/* Code Viewer Panel */}
           <div className="lg:col-span-3 space-y-3">
-            {selectedFile && (
+            {visibleSelectedFile && (
               <div className="p-3 rounded-lg bg-surface border border-border flex items-center justify-between text-xs">
                 <div>
-                  <span className="font-mono text-white font-semibold">{selectedFile.relative_path}</span>
+                  <span className="font-mono text-white font-semibold">{visibleSelectedFile.relative_path}</span>
                   <span className="text-slate-500 ml-3">
-                    {selectedFile.language} • {selectedFile.line_count} lines • {selectedFile.size_bytes} bytes
+                    {visibleSelectedFile.language} • {visibleSelectedFile.line_count} lines • {visibleSelectedFile.size_bytes} bytes
                   </span>
                 </div>
-                {selectedFile.is_test_file && (
+                {visibleSelectedFile.is_test_file && (
                   <span className="px-2 py-0.5 rounded bg-amber-950 border border-amber-500/30 text-amber-300 text-[10px] font-mono">
                     Test File
                   </span>
@@ -177,8 +225,8 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
             )}
 
             <CodeViewer
-              code={fileContent}
-              language={selectedFile?.language.toLowerCase() || "python"}
+              code={visibleSelectedFile ? fileContent : ""}
+              language={visibleSelectedFile?.language.toLowerCase() || "python"}
               maxHeight="540px"
             />
           </div>
@@ -186,7 +234,7 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
       )}
 
       {tab === "graph" && (
-        <KnowledgeGraphView nodes={graphData.nodes} edges={graphData.edges} />
+        <KnowledgeGraphView nodes={visibleGraphData.nodes} edges={visibleGraphData.edges} />
       )}
 
       {tab === "rag" && (
@@ -238,10 +286,10 @@ export const ExplorerPage: React.FC<ExplorerPageProps> = ({ repository }) => {
           {/* All Chunks Grid */}
           <div className="space-y-2">
             <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider font-mono">
-              Indexed Code Chunks ({chunks.length})
+              Indexed Code Chunks ({visibleChunks.length})
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {chunks.slice(0, 10).map((chunk) => (
+              {visibleChunks.slice(0, 10).map((chunk) => (
                 <div key={chunk.id} className="p-3.5 rounded-lg border border-border bg-surface">
                   <div className="flex items-center justify-between text-xs mb-2">
                     <span className="font-mono text-slate-300">
