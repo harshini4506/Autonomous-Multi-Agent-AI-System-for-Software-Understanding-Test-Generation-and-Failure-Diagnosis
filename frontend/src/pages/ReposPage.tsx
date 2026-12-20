@@ -77,10 +77,18 @@ export const ReposPage: React.FC<ReposPageProps> = ({
         try {
           const repo = await api.importGit(gitName, repositoryUrl);
           importedRepositories.push(repo);
-          successMessages.push(`Git repository '${repo.name}' was cloned successfully.`);
+          const pipeline = await api.runFullPipeline(repo.id);
+          if (pipeline.status === "FAILED") {
+            throw new Error(pipeline.error || "The autonomous pipeline failed");
+          }
+          successMessages.push(
+            pipeline.status === "NEEDS_HUMAN_REVIEW"
+              ? `Git repository '${repo.name}' was analyzed, but repairs were paused: ${pipeline.repair_blocked_reason}`
+              : `Git repository '${repo.name}' was cloned, analyzed, and processed through test generation.`,
+          );
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "Import failed";
-          errors.push(`Git import: ${message}`);
+          errors.push(`Git repository processing: ${message}`);
         }
       }
 
@@ -135,7 +143,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
         <div className="border-b border-border pb-3 mb-4">
           <h3 className="text-sm font-semibold text-slate-200">Import a Repository</h3>
           <p className="mt-1 text-xs text-slate-400">
-            Provide a ZIP archive, a GitHub/Git URL, or both. When both are provided, they are imported as separate repositories.
+            Provide a ZIP archive, a GitHub/Git URL, or both. Each imported repository runs through analysis and test generation.
           </p>
         </div>
 
@@ -236,7 +244,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
               disabled={loading}
               className="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 text-xs font-semibold transition-all disabled:opacity-50"
             >
-              {loading ? "Importing & Processing..." : "Import Repository"}
+              {loading ? "Importing & Processing..." : "Import & Run Pipeline"}
             </button>
           </div>
         </form>
