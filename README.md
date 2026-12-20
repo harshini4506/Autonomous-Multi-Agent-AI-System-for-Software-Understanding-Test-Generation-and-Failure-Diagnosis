@@ -11,9 +11,9 @@
 
 ## 1. System Overview
 
-**AUTONOMA** is an end-to-end, research-oriented, full-stack platform combining **Large Language Models (LLMs)**, **Retrieval-Augmented Generation (RAG)**, **Multi-Agent Orchestration**, **Abstract Syntax Tree (AST) code analysis**, **isolated execution sandboxing**, and **closed-loop self-healing software testing**.
+**AUTONOMA** is an end-to-end, research-oriented, full-stack platform combining **Large Language Models (LLMs)**, **Retrieval-Augmented Generation (RAG)**, **Multi-Agent Orchestration**, **Abstract Syntax Tree (AST) code analysis**, and **workspace-isolated software testing**.
 
-The platform autonomously ingests software repositories (via ZIP upload or Git clone), parses source code into a symbol knowledge graph, derives structured testing requirements, generates syntactically verified executable pytest suites, executes them in isolated workspaces, classifies failures across a calibrated 6-class taxonomy, synthesizes non-destructive unified diff patches, and independently verifies repairs without regressions.
+The platform ingests software repositories (via ZIP upload or Git clone), parses source code into a symbol knowledge graph, derives test scenarios from repository evidence, and generates tests only when a behavioral oracle can be grounded in source contracts or a configured LLM response. Generated tests are collection-checked, run against a workspace copy, and remain unapproved until reviewed. Failures are classified across a six-class taxonomy; candidate repairs are AST-checked and compared with pre-repair test results before verification.
 
 ---
 
@@ -136,9 +136,10 @@ Section 9 defines a benchmark evaluation runner comparing five distinct configur
 
 The platform implements multi-layer defense against malicious or untrusted repositories:
 - **Zip-Slip Directory Traversal Protection**: Rejects archive paths containing `..` or absolute paths attempting to extract outside the designated workspace.
-- **File Size Quotas**: Limits uncompressed archive entries (max 25MB/file, max 100MB/archive).
+- **File Size Quotas**: Archive entry and upload limits are configured through `MAX_FILE_SIZE_BYTES` and `MAX_REPO_ZIP_BYTES`.
 - **Secret Redaction**: Regex-based secret detection redacts tokens (`sk-...`, `ghp_...`, passwords, AWS keys) with `***REDACTED***` prior to prompt creation and log storage.
-- **Disposable Workspaces**: Each execution runs in a freshly cloned sandbox (`data/workspaces/exec_*`), preserving original repositories.
+- **Secret Exclusion**: Repository indexing skips `.env*`, key/certificate, and SQLite database files.
+- **Workspace Isolation**: Each execution runs in a disposable repository copy (`data/workspaces/exec_*`), and the test subprocess receives an environment-variable allowlist. This is not an OS sandbox: network access, CPU/memory, and child processes are not restricted.
 - **Command Allowlisting**: Only approved test commands (`pytest`, `coverage`, `python`) are executed; destructive commands (`rm -rf`, format, arbitrary shell piping) are immediately rejected.
 
 ---
@@ -224,8 +225,18 @@ cd ..
 ### 3. Environment Configuration
 ```bash
 cp .env.example .env
-# By default, LLM_PROVIDER=mock allows running the entire platform locally without external API keys!
+# Mock mode supports local workflow demos, but cannot provide reliable diagnoses or repair patches.
+# Configure a live provider (for example LLM_PROVIDER=openai and OPENAI_API_KEY) for self-healing.
 ```
+
+Repairs are not auto-approved by default. Verification is permitted only after a safety-checked
+patch has been applied to the isolated workspace.
+
+For an OpenAI-compatible custom provider, select **Custom OpenAI-Compatible** on the Settings page,
+enter its API base URL and model, optionally add the API key, then save and test connectivity.
+The key is never returned by the settings API. Settings changed in the UI apply to the running
+backend; set `LLM_PROVIDER=custom`, `CUSTOM_API_BASE`, `CUSTOM_MODEL`, and optionally
+`CUSTOM_API_KEY` in `.env` to keep the configuration across restarts.
 
 ### 4. Running the Application
 
@@ -252,21 +263,11 @@ The system bundles a deterministic real-world microservice (`FastAPI E-Commerce 
 2. **Step 2: Run Autonomous Pipeline**: Click **"Run Autonomous Pipeline"** in the top navigation header.
 3. **Step 3: Repository Understanding**: The agent parses the AST, identifies `calculate_discount` and `calculate_cart_total`, extracts API endpoints, and indexes semantic chunks.
 4. **Step 4: AI Planning & Test Generation**: Synthesizes functional, negative, boundary, and API tests.
-5. **Step 5: Execution in Disposable Sandbox**: Tests execute in an isolated workspace. The boundary scenario fails because `discount_service.py` calculates a $240 discount on a $1200 VIP order, violating the $100 ceiling limit!
+5. **Step 5: Baseline Test Gate**: Generated test files are collection-checked and run against a workspace copy. A source-documented discount ceiling test can expose the sample's uncapped VIP discount; tests without a supported oracle remain unapproved and are not executed.
 6. **Step 6: Failure Diagnosis**: The agent pinpoints `AssertionError: assert 240.0 <= 100.0`, classifies the failure as a `potential_application_defect`, and assigns 91% confidence.
-7. **Step 7: Repair Proposal**: The Repair Agent synthesizes the minimal non-destructive patch:
-   ```diff
-   --- a/app/services/discount_service.py
-   +++ b/app/services/discount_service.py
-   @@ -21,4 +21,6 @@
-        if subtotal >= 200:
-            discount = subtotal * 0.05
-   +    # Enforce maximum discount limit constraint
-   +    discount = min(discount, 100.0)
-        return round(float(discount), 2)
-   ```
-8. **Step 8: Independent Verification**: The patch is applied strictly to the disposable workspace. All tests (including regression tests) are re-run.
-9. **Step 9: Verified Outcome**: The Verification Agent records a clean transition from `FAILED` to `PASSED` with 0 regressions, marking the fix as **`VERIFIED`**.
+7. **Step 7: Repair Proposal**: A configured LLM may propose a patch. The deterministic fallback does not invent a sample-specific fix; missing or unsafe proposals are rejected.
+8. **Step 8: Independent Verification**: An accepted patch is applied only in the disposable workspace. The Verification Agent compares the diagnosed test and previously passing tests with their pre-repair results.
+9. **Step 9: Verification Outcome**: A repair is marked **`VERIFIED`** only when the diagnosed test transitions to passing and no baseline-passing test regresses. Missing comparison evidence is reported as inconclusive.
 
 ---
 

@@ -149,7 +149,7 @@ export const api = {
   getExportCsvUrl: (repoId: string) => `${API_BASE}/repositories/${repoId}/benchmark/export-csv`,
 
   // Full Pipeline
-  runFullPipeline: (repoId: string, auto_approve_repairs = true) =>
+  runFullPipeline: (repoId: string, auto_approve_repairs = false) =>
     request<any>(`/repositories/${repoId}/run-full-pipeline`, {
       method: "POST",
       body: JSON.stringify({ auto_approve_repairs }),

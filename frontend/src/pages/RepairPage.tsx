@@ -12,6 +12,12 @@ interface RepairPageProps {
   repository: Repository | null;
 }
 
+const NON_REPAIRABLE_DIAGNOSES = new Set([
+  "environment_failure",
+  "flaky_behavior",
+  "insufficient_evidence",
+]);
+
 export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
   const [proposal, setProposal] = useState<RepairProposal | null>(null);
   const [verification, setVerification] = useState<VerificationRun | null>(null);
@@ -26,11 +32,20 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
 
   const loadData = async () => {
     if (!repository) return;
+    setProposal(null);
+    setVerification(null);
     try {
       const execs = await api.getExecutions(repository.id);
-      if (execs.length > 0) {
-        const diagList = await api.getDiagnoses(execs[0].id);
+      const failedExecution = execs.find(
+        (execution) =>
+          !["verification", "flaky_rerun", "generation_gate"].includes(execution.run_type) &&
+          (execution.failed_tests > 0 || execution.errored_tests > 0),
+      );
+      if (failedExecution) {
+        const diagList = await api.getDiagnoses(failedExecution.id);
         setDiagnoses(diagList);
+      } else {
+        setDiagnoses([]);
       }
     } catch {
       setDiagnoses([]);
@@ -38,10 +53,13 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
   };
 
   const handleProposeRepair = async () => {
-    if (!diagnoses.length) return;
+    const diagnosis = diagnoses.find(
+      (item) => !NON_REPAIRABLE_DIAGNOSES.has(item.classification),
+    );
+    if (!diagnosis) return;
     setLoading(true);
     try {
-      const p = await api.proposeRepair(diagnoses[0].id);
+      const p = await api.proposeRepair(diagnosis.id);
       setProposal(p);
     } catch (err: any) {
       alert(`Repair proposal error: ${err.message}`);
@@ -52,14 +70,21 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
 
   const handleApproveRepair = async (approved: boolean) => {
     if (!proposal) return;
+    if (approved && !proposal.safety_checks_passed) {
+      alert("This repair proposal did not pass patch validation and cannot be applied.");
+      return;
+    }
     setLoading(true);
     try {
       const updated = await api.approveRepair(proposal.id, approved, true);
-      setProposal(updated);
       if (approved) {
+        setProposal(updated);
         // Automatically trigger independent verification
         const vRun = await api.verifyRepair(proposal.id);
         setVerification(vRun);
+      } else {
+        setProposal(null);
+        setVerification(null);
       }
     } catch (err: any) {
       alert(`Approval error: ${err.message}`);
@@ -69,7 +94,7 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
   };
 
   const handleRunVerification = async () => {
-    if (!proposal) return;
+    if (!proposal || proposal.status !== "APPLIED") return;
     setLoading(true);
     try {
       const vRun = await api.verifyRepair(proposal.id);
@@ -89,6 +114,10 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
     );
   }
 
+  const canProposeRepair = diagnoses.some(
+    (diagnosis) => !NON_REPAIRABLE_DIAGNOSES.has(diagnosis.classification),
+  );
+
   return (
     <div className="space-y-6">
       {/* Top Header */}
@@ -106,7 +135,7 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
         </div>
 
         <div className="flex items-center gap-3">
-          {!proposal && diagnoses.length > 0 && (
+          {!proposal && canProposeRepair && (
             <button
               onClick={handleProposeRepair}
               disabled={loading}
@@ -117,7 +146,7 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
             </button>
           )}
 
-          {proposal && (
+          {proposal?.status === "APPLIED" && (
             <button
               onClick={handleRunVerification}
               disabled={loading}
@@ -130,8 +159,30 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
         </div>
       </div>
 
+      {!proposal && diagnoses.length > 0 && !canProposeRepair && (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-4 text-sm text-amber-200"
+        >
+          These failures are classified as environmental, flaky, or unsupported by
+          sufficient evidence. Resolve the test environment or gather better
+          evidence before proposing a code repair.
+        </div>
+      )}
+
       {proposal ? (
         <div className="space-y-6">
+          {!proposal.safety_checks_passed && (
+            <div
+              role="alert"
+              className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-4 text-sm text-amber-200"
+            >
+              This proposal did not pass patch validation and cannot be applied.
+              Review the rationale and generate a valid proposal before attempting
+              self-healing.
+            </div>
+          )}
+
           {/* Patch Overview Banner */}
           <div className="rounded-xl border border-border bg-surface p-5">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border">
@@ -151,8 +202,9 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
                   <>
                     <button
                       onClick={() => handleApproveRepair(true)}
-                      disabled={loading}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold shadow-sm"
+                      disabled={loading || !proposal.safety_checks_passed}
+                      title={!proposal.safety_checks_passed ? "Proposal did not pass patch validation" : undefined}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold shadow-sm disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <Check className="w-3.5 h-3.5" />
                       <span>Approve & Apply</span>

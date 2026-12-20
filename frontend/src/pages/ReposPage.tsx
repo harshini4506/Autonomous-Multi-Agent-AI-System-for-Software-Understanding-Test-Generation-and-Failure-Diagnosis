@@ -43,11 +43,15 @@ export const ReposPage: React.FC<ReposPageProps> = ({
     setSuccess("");
     try {
       const repo = await api.uploadZip(file, name || file.name.replace(".zip", ""));
-      const pipeline = await api.runFullPipeline(repo.id, true);
+      const pipeline = await api.runFullPipeline(repo.id);
       if (pipeline.status === "FAILED") {
         throw new Error(pipeline.error || "The autonomous pipeline failed");
       }
-      setSuccess(`Repository '${repo.name}' was uploaded, analyzed, and processed through test generation.`);
+      setSuccess(
+        pipeline.status === "NEEDS_HUMAN_REVIEW"
+          ? `Repository '${repo.name}' was processed, but repairs were paused: ${pipeline.repair_blocked_reason}`
+          : `Repository '${repo.name}' was uploaded, analyzed, and processed through test generation.`,
+      );
       setFile(null);
       setName("");
       onRefresh();

@@ -98,8 +98,27 @@ class WorkflowOrchestrator:
                 diagnoses = await self.agent_diagnosis.run(session, execution)
                 results["stages_completed"].append("DIAGNOSIS")
 
-                if diagnoses:
-                    primary_diag = diagnoses[0]
+                repairable_diagnoses = [
+                    diagnosis for diagnosis in diagnoses
+                    if diagnosis.classification not in {
+                        "environment_failure",
+                        "flaky_behavior",
+                        "insufficient_evidence",
+                    }
+                ]
+                if not repairable_diagnoses:
+                    await update_stage(
+                        WorkflowState.NEEDS_HUMAN_REVIEW,
+                        "Failure evidence does not justify an automatic source-code repair",
+                    )
+                    results["status"] = "NEEDS_HUMAN_REVIEW"
+                    results["repair_blocked_reason"] = (
+                        "Failures were environmental, flaky, or lacked sufficient evidence."
+                    )
+                    return results
+
+                if repairable_diagnoses:
+                    primary_diag = repairable_diagnoses[0]
                     await update_stage(WorkflowState.REPAIR_PROPOSED, "Synthesizing minimal repair patch diff")
                     proposal = await self.agent_repair.run(
                         session=session,
@@ -110,6 +129,18 @@ class WorkflowOrchestrator:
                     results["repair_proposal_id"] = proposal.id
 
                     if auto_approve_repairs:
+                        if not proposal.safety_checks_passed:
+                            await update_stage(
+                                WorkflowState.NEEDS_HUMAN_REVIEW,
+                                "Repair was not applied because its safety checks failed",
+                            )
+                            results["status"] = "NEEDS_HUMAN_REVIEW"
+                            results["repair_blocked_reason"] = (
+                                "No safe patch was produced; configure a working LLM provider "
+                                "or review the failure manually."
+                            )
+                            return results
+
                         await update_stage(WorkflowState.REEXECUTING, "Applying patch to isolated workspace")
                         RepairAgent.apply_patch_to_workspace(execution.workspace_path, proposal)
 
@@ -123,6 +154,18 @@ class WorkflowOrchestrator:
                         results["stages_completed"].append("VERIFICATION")
                         results["verification_status"] = v_run.status
                     else:
+                        if not proposal.safety_checks_passed:
+                            await update_stage(
+                                WorkflowState.NEEDS_HUMAN_REVIEW,
+                                "Repair proposal failed safety checks and cannot be approved",
+                            )
+                            results["status"] = "NEEDS_HUMAN_REVIEW"
+                            results["repair_blocked_reason"] = (
+                                "No safe patch was produced; configure a working LLM provider "
+                                "or review the failure manually."
+                            )
+                            return results
+
                         await update_stage(WorkflowState.AWAITING_APPROVAL, "Repair proposed and awaiting human review")
                         results["status"] = "AWAITING_APPROVAL"
                         return results

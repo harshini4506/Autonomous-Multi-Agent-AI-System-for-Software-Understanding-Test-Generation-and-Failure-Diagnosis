@@ -1,11 +1,11 @@
 import json
+import re
 import uuid
 from typing import Dict, Any, List
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
-from backend.app.database.models import Repository, RepositoryAnalysis, TestPlan, KnowledgeChunk
-from backend.app.rag.retriever import CodeRetriever
+from backend.app.database.models import Repository, RepositoryAnalysis, TestPlan
 
 class AIPlanningAgent(BaseAgent):
     def __init__(self):
@@ -23,12 +23,16 @@ class AIPlanningAgent(BaseAgent):
         funcs = analysis.detected_functionalities if analysis else []
         apis = analysis.detected_apis if analysis else []
 
-        # Retrieve relevant code context for top functionalities
-        evidence_snippets = []
-        for fn in funcs[:4]:
-            results = await CodeRetriever.search(session, repository.id, fn.get("name", ""), top_k=2)
-            for r in results:
-                evidence_snippets.append(f"Function: {r.symbol_name} ({r.file_path}:{r.start_line}-{r.end_line}):\n{r.content[:300]}")
+        evidence_snippets = [
+            (
+                f"Function: {fn.get('target_symbol', fn.get('name', ''))} "
+                f"({fn.get('target_file', 'unknown')}):\n"
+                f"Signature parameters: {json.dumps(fn.get('args', []))}\n"
+                f"Docstring contract: {fn.get('docstring', '')}"
+            )
+            for fn in funcs[:12]
+            if fn.get("category") != "api"
+        ]
 
         context_prompt = (
             f"Repository: {repository.name}\n"
@@ -36,27 +40,37 @@ class AIPlanningAgent(BaseAgent):
             f"Detected Functionalities: {json.dumps(funcs, indent=2)}\n"
             f"API Endpoints: {json.dumps(apis, indent=2)}\n\n"
             f"Source Evidence Snippets:\n" + "\n---\n".join(evidence_snippets[:5]) + "\n\n"
-            "Task: Generate a structured test plan covering positive/functional, negative/validation, boundary/limit, and API integration scenarios."
+            "Task: Generate a structured test plan with executable, concrete checks. "
+            "Derive expected values only from explicit docstrings, type constraints, or API schemas. "
+            "For every check include a call expression, an assertion expression, and a source citation. "
+            "If no documented oracle exists, set checks to [] and state that manual review is required."
         )
 
         sys_prompt = (
             "You are an expert QA Software Architect. Output a JSON object with keys 'title', 'strategy_summary', and 'scenarios'. "
             "Each scenario must have 'id', 'title', 'category' (functional, negative, boundary, api, regression), 'priority' (critical, high, medium, low), "
             "'target_functionality', 'target_file', 'description', 'preconditions', 'expected_outcome', and 'source_references'."
+            " Add 'checks' as a list of {call, expect, source} objects."
         )
 
-        response_text = await self.llm.generate_completion(context_prompt, sys_prompt, temperature=0.2, response_format_json=True)
+        response_text = await self.generate_completion(context_prompt, sys_prompt, temperature=0.2, response_format_json=True)
 
         try:
             plan_data = json.loads(response_text)
         except Exception:
             plan_data = self._generate_fallback_plan(funcs, apis)
 
-        # The provider response is advisory. Expand the complete repository
-        # inventory locally so mock/small-model responses cannot reduce coverage.
-        scenarios = self._expand_inventory_plan(funcs, apis)
-        if not scenarios:
-            scenarios = plan_data.get("scenarios", [])
+        scenarios = plan_data.get("scenarios", [])
+        if not isinstance(scenarios, list):
+            scenarios = []
+        scenarios = [
+            scenario for scenario in scenarios
+            if isinstance(scenario, dict) and scenario.get("id")
+        ]
+        if scenarios:
+            scenarios = self._attach_documented_checks(scenarios, funcs)
+        else:
+            scenarios = self._expand_inventory_plan(funcs, apis)
         if not scenarios:
             scenarios = self._generate_fallback_plan(funcs, apis)["scenarios"]
 
@@ -80,6 +94,71 @@ class AIPlanningAgent(BaseAgent):
         )
 
         return test_plan
+
+    @staticmethod
+    def _attach_documented_checks(
+        scenarios: List[Dict[str, Any]],
+        functionalities: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        by_file_and_symbol = {
+            (
+                item.get("target_file", ""),
+                item.get("target_symbol", item.get("name", "")),
+            ): item
+            for item in functionalities
+            if item.get("category") != "api"
+        }
+        for scenario in scenarios:
+            if scenario.get("checks"):
+                continue
+            target_file = scenario.get("target_file", "")
+            target_text = str(scenario.get("target_functionality", "")).lower()
+            candidate = next(
+                (
+                    item for (path, symbol), item in by_file_and_symbol.items()
+                    if path == target_file and symbol.lower() in target_text
+                ),
+                None,
+            )
+            if candidate is None:
+                matching = [
+                    item for (path, _), item in by_file_and_symbol.items()
+                    if path == target_file
+                ]
+                candidate = matching[0] if len(matching) == 1 else None
+            if candidate is None:
+                continue
+            docstring = candidate.get("docstring", "")
+            limit_match = re.search(
+                r"(?:maximum|max(?:imum)?|ceiling|cap)[\s\S]{0,120}?"
+                r"(?:is|of|=)\s*\$?(\d+(?:\.\d+)?)",
+                docstring,
+                re.IGNORECASE,
+            )
+            if not limit_match:
+                continue
+            args = candidate.get("args", [])
+            call_args = {}
+            for arg in args:
+                name = str(arg).lower()
+                if any(term in name for term in ("tier", "level", "plan")):
+                    call_args[arg] = "VIP"
+                elif any(term in name for term in ("amount", "total", "price", "subtotal", "value")):
+                    call_args[arg] = max(1000, int(float(limit_match.group(1)) * 10 + 1))
+                else:
+                    call_args = {}
+                    break
+            if call_args:
+                call = (
+                    f"{candidate.get('target_symbol', candidate.get('name'))}"
+                    f"({', '.join(f'{key}={value!r}' for key, value in call_args.items())})"
+                )
+                scenario["checks"] = [{
+                    "call": call,
+                    "expect": f"result <= {float(limit_match.group(1))!r}",
+                    "source": f"{target_file}:docstring",
+                }]
+        return scenarios
 
     def _generate_fallback_plan(self, funcs: List[Dict[str, Any]], apis: List[Dict[str, Any]]) -> Dict[str, Any]:
         scenarios = []

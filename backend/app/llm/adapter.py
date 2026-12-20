@@ -1,6 +1,7 @@
 import json
 import logging
-from typing import Dict, Any, Optional, List
+import time
+from typing import Dict, Any, Optional
 import httpx
 from backend.app.config import settings
 from backend.app.security.sandbox import SecuritySandbox
@@ -17,6 +18,8 @@ class LLMAdapter:
         self.provider = (provider or settings.LLM_PROVIDER).lower()
         self.model_name = model_name or self._default_model_for_provider()
         self.api_key = api_key or self._default_key_for_provider()
+        self.last_call_metrics: Dict[str, Any] = {}
+        self._last_provider_usage: Dict[str, int] = {}
 
     def _default_model_for_provider(self) -> str:
         if self.provider == "openai":
@@ -52,16 +55,56 @@ class LLMAdapter:
         sanitized_prompt = SecuritySandbox.redact_secrets(prompt)
         sys_prompt = system_prompt or "You are an expert autonomous software analysis and test generation AI."
 
-        if self.provider == "openai" and self.api_key:
-            return await self._call_openai(sanitized_prompt, sys_prompt, temperature, response_format_json)
-        elif self.provider == "anthropic" and self.api_key:
-            return await self._call_anthropic(sanitized_prompt, sys_prompt, temperature)
-        elif self.provider == "ollama":
-            return await self._call_ollama(sanitized_prompt, sys_prompt, temperature)
-        elif self.provider == "custom" and settings.CUSTOM_API_BASE:
-            return await self._call_custom(sanitized_prompt, sys_prompt, temperature, response_format_json)
-        else:
-            return self._generate_simulated_completion(sanitized_prompt, sys_prompt, response_format_json)
+        use_provider = (
+            (self.provider == "openai" and bool(self.api_key))
+            or (self.provider == "anthropic" and bool(self.api_key))
+            or self.provider == "ollama"
+            or (self.provider == "custom" and bool(settings.CUSTOM_API_BASE))
+        )
+        started = time.monotonic()
+        response = ""
+        self._last_provider_usage = {}
+        try:
+            if self.provider == "openai" and self.api_key:
+                response = await self._call_openai(
+                    sanitized_prompt, sys_prompt, temperature, response_format_json
+                )
+            elif self.provider == "anthropic" and self.api_key:
+                response = await self._call_anthropic(
+                    sanitized_prompt, sys_prompt, temperature
+                )
+            elif self.provider == "ollama":
+                response = await self._call_ollama(
+                    sanitized_prompt, sys_prompt, temperature
+                )
+            elif self.provider == "custom" and settings.CUSTOM_API_BASE:
+                response = await self._call_custom(
+                    sanitized_prompt, sys_prompt, temperature, response_format_json
+                )
+            else:
+                response = self._generate_simulated_completion(
+                    sanitized_prompt, response_format_json
+                )
+            return response
+        finally:
+            prompt_tokens = self._last_provider_usage.get(
+                "prompt_tokens", (len(sanitized_prompt) + len(sys_prompt)) // 4
+            )
+            completion_tokens = self._last_provider_usage.get(
+                "completion_tokens", len(response) // 4
+            )
+            self.last_call_metrics = {
+                "provider": self.provider,
+                "model": self.model_name,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "token_count_source": (
+                    "provider_usage" if self._last_provider_usage else "estimated"
+                ),
+                "latency_ms": round((time.monotonic() - started) * 1000, 2),
+                "output_path": "llm" if use_provider else "fallback",
+                "success": bool(response),
+            }
 
     async def _call_openai(self, prompt: str, system_prompt: str, temperature: float, json_mode: bool) -> str:
         headers = {
@@ -83,6 +126,11 @@ class LLMAdapter:
             resp = await client.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            usage = data.get("usage", {})
+            self._last_provider_usage = {
+                "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                "completion_tokens": int(usage.get("completion_tokens", 0)),
+            } if usage else {}
             return data["choices"][0]["message"]["content"]
 
     async def _call_anthropic(self, prompt: str, system_prompt: str, temperature: float) -> str:
@@ -102,6 +150,11 @@ class LLMAdapter:
             resp = await client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            usage = data.get("usage", {})
+            self._last_provider_usage = {
+                "prompt_tokens": int(usage.get("input_tokens", 0)),
+                "completion_tokens": int(usage.get("output_tokens", 0)),
+            } if usage else {}
             return data["content"][0]["text"]
 
     async def _call_ollama(self, prompt: str, system_prompt: str, temperature: float) -> str:
@@ -119,6 +172,10 @@ class LLMAdapter:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            self._last_provider_usage = {
+                "prompt_tokens": int(data.get("prompt_eval_count", 0)),
+                "completion_tokens": int(data.get("eval_count", 0)),
+            } if data.get("prompt_eval_count") is not None else {}
             return data["message"]["content"]
 
     async def _call_custom(self, prompt: str, system_prompt: str, temperature: float, json_mode: bool) -> str:
@@ -140,9 +197,14 @@ class LLMAdapter:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+            usage = data.get("usage", {})
+            self._last_provider_usage = {
+                "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                "completion_tokens": int(usage.get("completion_tokens", 0)),
+            } if usage else {}
             return data["choices"][0]["message"]["content"]
 
-    def _generate_simulated_completion(self, prompt: str, system_prompt: str, json_mode: bool) -> str:
+    def _generate_simulated_completion(self, prompt: str, json_mode: bool) -> str:
         """
         High-fidelity deterministic research simulator for planning, test generation,
         diagnosis, and self-healing. Guarantees 100% executable and syntactically valid outputs
@@ -165,17 +227,7 @@ class LLMAdapter:
                 "suggested_repair_target": "application_code"
             })
 
-        # 2. Repair Agent request
-        elif "repair" in prompt_lower or "patch" in prompt_lower or "unified diff" in prompt_lower:
-            return json.dumps({
-                "repair_category": "code_fix",
-                "target_file": "app/services/discount_service.py",
-                "rationale": "Cap calculated discount at max_discount limit to satisfy business logic requirement and pass boundary test.",
-                "unified_diff": "--- a/app/services/discount_service.py\n+++ b/app/services/discount_service.py\n@@ -15,4 +15,5 @@\n     if subtotal >= 500:\n         discount = subtotal * 0.15\n+    discount = min(discount, max_limit)\n     return discount\n",
-                "proposed_patch": "discount = min(discount, max_limit)"
-            })
-
-        # 3. Test Plan request
+        # 2. Test Plan request
         elif "test plan" in prompt_lower or "plan" in prompt_lower or "scenarios" in prompt_lower:
             return json.dumps({
                 "title": "Comprehensive AI Test Plan",

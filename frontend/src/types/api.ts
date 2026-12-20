@@ -220,6 +220,7 @@ export interface SettingsData {
   custom_api_base: string;
   custom_api_key?: string;
   custom_model: string;
+  has_custom_key: boolean;
   test_timeout_seconds: number;
   max_repair_iterations: number;
   isolation_mode: string;

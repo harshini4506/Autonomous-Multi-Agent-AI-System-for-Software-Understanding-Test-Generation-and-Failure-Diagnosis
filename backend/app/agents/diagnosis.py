@@ -4,7 +4,14 @@ from typing import List, Dict, Any, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
-from backend.app.database.models import TestExecution, TestResult, FailureDiagnosis, TestCase
+from backend.app.agents.execution import TestExecutionAgent
+from backend.app.database.models import (
+    Repository,
+    TestExecution,
+    TestResult,
+    FailureDiagnosis,
+    TestCase,
+)
 from backend.app.rag.retriever import CodeRetriever
 
 TAXONOMY_CLASSES = [
@@ -36,6 +43,37 @@ class FailureDiagnosisAgent(BaseAgent):
         res = await session.execute(stmt)
         failed_results = list(res.scalars().all())
 
+        cases_by_id = {}
+        for result in failed_results:
+            if result.test_case_id:
+                case = await session.get(TestCase, result.test_case_id)
+                if case and case.syntax_valid:
+                    cases_by_id[case.id] = case
+
+        rerun_statuses = {}
+        if cases_by_id:
+            repository = await session.get(Repository, execution.repository_id)
+            if repository:
+                rerun_execution = await TestExecutionAgent().run(
+                    session=session,
+                    repository=repository,
+                    run_type="flaky_rerun",
+                    selected_test_cases=list(cases_by_id.values()),
+                    custom_workspace_path=execution.workspace_path,
+                    test_paths=list(dict.fromkeys(
+                        case.file_path for case in cases_by_id.values()
+                    )),
+                )
+                rerun_results = await session.execute(
+                    select(TestResult).where(
+                        TestResult.execution_id == rerun_execution.id
+                    )
+                )
+                rerun_statuses = {
+                    result.test_name: result.status
+                    for result in rerun_results.scalars().all()
+                }
+
         diagnoses: List[FailureDiagnosis] = []
 
         for result in failed_results:
@@ -50,7 +88,13 @@ class FailureDiagnosisAgent(BaseAgent):
             retrieved = await CodeRetriever.search(session, execution.repository_id, query, top_k=2)
             retrieved_context = "\n---\n".join([f"# {r.file_path} (L{r.start_line}-{r.end_line}):\n{r.content}" for r in retrieved])
 
-            diag_obj = await self._diagnose_failure(execution, result, test_case, retrieved_context)
+            diag_obj = await self._diagnose_failure(
+                execution,
+                result,
+                test_case,
+                retrieved_context,
+                rerun_statuses.get(result.test_name),
+            )
             session.add(diag_obj)
             diagnoses.append(diag_obj)
 
@@ -68,11 +112,13 @@ class FailureDiagnosisAgent(BaseAgent):
         execution: TestExecution,
         result: TestResult,
         test_case: Optional[TestCase],
-        retrieved_context: str
+        retrieved_context: str,
+        rerun_status: Optional[str] = None,
     ) -> FailureDiagnosis:
         prompt = (
             f"Failing Test Name: {result.test_name}\n"
             f"Test Status: {result.status}\n"
+            f"Single rerun status: {rerun_status or 'not available'}\n"
             f"Target Functionality: {test_case.target_functionality if test_case else 'Unknown'}\n"
             f"Target File: {test_case.target_file if test_case else 'Unknown'}\n"
             f"Stack Trace Excerpt:\n{result.stack_trace[:1500]}\n\n"
@@ -88,12 +134,34 @@ class FailureDiagnosisAgent(BaseAgent):
             "'recommended_action', 'suggested_repair_target' ('application_code' or 'test')."
         )
 
-        response = await self.llm.generate_completion(prompt, sys_prompt, temperature=0.1, response_format_json=True)
+        response = await self.generate_completion(prompt, sys_prompt, temperature=0.1, response_format_json=True)
 
-        try:
-            data = json.loads(response)
-        except Exception:
-            data = self._deterministic_classification(result, test_case)
+        if self.llm.last_call_metrics.get("output_path") == "fallback":
+            data = self._deterministic_classification(result)
+        else:
+            try:
+                data = json.loads(response)
+                if not isinstance(data, dict):
+                    raise ValueError("Diagnosis response must be a JSON object")
+            except (json.JSONDecodeError, TypeError, ValueError):
+                data = self._deterministic_classification(result)
+        if result.status in {"FAILED", "ERROR"} and rerun_status == "PASSED":
+            data["classification"] = "flaky_behavior"
+            data["root_cause"] = (
+                "The test failed initially but passed on one immediate rerun; "
+                "intermittent behavior or unstable test conditions are likely."
+            )
+            data["confidence_score"] = 0.85
+            data["recommended_action"] = (
+                "Repeat the test under controlled conditions and inspect shared state, "
+                "timing dependencies, and nondeterministic inputs."
+            )
+            evidence = data.get("supporting_evidence")
+            if not isinstance(evidence, dict):
+                evidence = {}
+            evidence["rerun_status"] = rerun_status
+            evidence["initial_status"] = result.status
+            data["supporting_evidence"] = evidence
 
         classification = data.get("classification", "potential_application_defect")
         if classification not in TAXONOMY_CLASSES:
@@ -115,29 +183,41 @@ class FailureDiagnosisAgent(BaseAgent):
             suggested_repair_target=data.get("suggested_repair_target", "application_code" if "boundary" in result.test_name else "test")
         )
 
-    def _deterministic_classification(self, result: TestResult, test_case: Optional[TestCase]) -> Dict[str, Any]:
+    def _deterministic_classification(self, result: TestResult) -> Dict[str, Any]:
         trace = (result.stack_trace or "").lower()
         if "modulenotfounderror" in trace or "importerror" in trace or "nosuchfile" in trace:
             return {
                 "classification": "environment_failure",
-                "root_cause": "Dependency or module resolution error in environment.",
+                "root_cause": (
+                    "The test could not import a module; the dependency or Python "
+                    "module path is missing from the execution environment."
+                ),
                 "confidence_score": 0.95,
                 "suggested_repair_target": "test",
-                "recommended_action": "Check fixture paths and environment package installs."
-            }
-        elif "assertionerror" in trace and ("exceeded" in trace or "assert" in trace):
-            return {
-                "classification": "potential_application_defect",
-                "root_cause": "Application function returned a value that violates the invariant or boundary cap.",
-                "confidence_score": 0.91,
-                "suggested_repair_target": "application_code",
-                "recommended_action": "Propose minimal patch to enforce upper limit constraint."
+                "recommended_action": (
+                    "Check the repository dependency manifest and configure the test "
+                    "environment before diagnosing application behavior."
+                ),
+                "supporting_evidence": {
+                    "trace_excerpt": (result.stack_trace or "")[-1000:],
+                    "error_message": result.error_message or "",
+                },
             }
         else:
             return {
-                "classification": "incorrect_test",
-                "root_cause": "Test assumption or assertion parameter was miscalibrated for the implementation specification.",
-                "confidence_score": 0.82,
+                "classification": "insufficient_evidence",
+                "root_cause": (
+                    "The available failure trace does not establish whether the "
+                    "application or the test is at fault."
+                ),
+                "confidence_score": 0.0,
                 "suggested_repair_target": "test",
-                "recommended_action": "Calibrate test fixture assertions to align with verified domain model."
+                "recommended_action": (
+                    "Review the full failure traceback and the documented behavior "
+                    "before proposing a repair."
+                ),
+                "supporting_evidence": {
+                    "trace_excerpt": (result.stack_trace or "")[-1000:],
+                    "error_message": result.error_message or "",
+                },
             }

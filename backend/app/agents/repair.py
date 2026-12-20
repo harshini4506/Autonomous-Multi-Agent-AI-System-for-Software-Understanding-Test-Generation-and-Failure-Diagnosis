@@ -1,14 +1,12 @@
-import os
+import ast
 import difflib
 import uuid
 import json
 from pathlib import Path
-from typing import Optional, Dict, Any, List
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
-from backend.app.database.models import FailureDiagnosis, RepairProposal, TestCase, TestResult, TestExecution
-from backend.app.rag.retriever import CodeRetriever
+from backend.app.database.models import FailureDiagnosis, RepairProposal, TestCase, TestResult
 from backend.app.security.sandbox import SecuritySandbox
 
 class RepairAgent(BaseAgent):
@@ -69,10 +67,15 @@ class RepairAgent(BaseAgent):
         # Safety verification on patch:
         # 1. Do NOT disable assertions
         # 2. Must not be empty or identical
-        safety_passed = True
+        safety_passed = (
+            proposed_content != original_content
+            and self._ast_patch_is_safe(original_content, proposed_content, repair_cat)
+        )
         if "assert False" in proposed_content or "pass  # disabled" in proposed_content:
             safety_passed = False
             rationale += " [WARNING: Repair attempt rejected due to assertion disabling policy]"
+        if not safety_passed:
+            rationale += " [WARNING: No valid, AST-safe patch was produced]"
 
         # Generate clean unified diff
         orig_lines = original_content.splitlines(keepends=True)
@@ -137,40 +140,74 @@ class RepairAgent(BaseAgent):
         sys_prompt = "You are an Automated Software Repair Agent. Respond in JSON format with 'proposed_code' and 'rationale'."
 
         try:
-            resp = await self.llm.generate_completion(prompt, sys_prompt, temperature=0.1, response_format_json=True)
+            resp = await self.generate_completion(prompt, sys_prompt, temperature=0.1, response_format_json=True)
+            if self.llm.last_call_metrics.get("output_path") == "fallback":
+                provider = self.llm.last_call_metrics.get("provider", "unknown")
+                return original_code, (
+                    f"Provider '{provider}' returned a simulated fallback, not a repair "
+                    "patch. Configure a live LLM provider and regenerate the proposal."
+                )
             data = json.loads(resp)
             proposed_code = data.get("proposed_code", "")
-            rationale = data.get("rationale", "")
-            if proposed_code and proposed_code != original_code:
+            rationale = str(data.get("rationale") or "")
+            if (
+                isinstance(proposed_code, str)
+                and proposed_code
+                and proposed_code != original_code
+            ):
                 return proposed_code, rationale
-        except Exception:
-            pass
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            return original_code, f"LLM repair response was invalid: {exc}"
 
-        # Deterministic self-healing logic for the sample repo bug (e.g. discount cap)
-        lines = original_code.splitlines()
-        repaired_lines = []
-        applied_fix = False
+        return original_code, "LLM did not return a proposed code change."
 
-        for line in lines:
-            if "return" in line and "discount" in line and not applied_fix:
-                indent = len(line) - len(line.lstrip())
-                prefix = " " * indent
-                repaired_lines.append(f"{prefix}# Enforce maximum discount limit constraint")
-                repaired_lines.append(f"{prefix}discount = min(discount, 100.0)")
-                repaired_lines.append(line)
-                applied_fix = True
-            elif "assert discount <=" in line and repair_cat == "test_repair":
-                # Test adjustment if test expectation had a slight typo
-                repaired_lines.append(line)
-            else:
-                repaired_lines.append(line)
+    @staticmethod
+    def _ast_patch_is_safe(
+        original_code: str,
+        proposed_code: str,
+        repair_category: str,
+    ) -> bool:
+        try:
+            original_tree = ast.parse(original_code) if original_code.strip() else ast.Module(body=[], type_ignores=[])
+            proposed_tree = ast.parse(proposed_code)
+        except SyntaxError:
+            return False
 
-        proposed_text = "\n".join(repaired_lines)
-        rationale_text = (
-            "Enforced upper boundary constraint on discount calculation (capped at 100.0) "
-            "to prevent business threshold violations without altering unrelated logic."
-        )
-        return proposed_text, rationale_text
+        forbidden_imports = {
+            "subprocess", "socket", "requests", "httpx", "urllib",
+            "ftplib", "telnetlib",
+        }
+        forbidden_calls = {"eval", "exec", "compile", "__import__", "system", "popen"}
+
+        def imports(tree):
+            names = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names.add(node.module.split(".")[0])
+            return names
+
+        if (imports(proposed_tree) - imports(original_tree)) & forbidden_imports:
+            return False
+
+        def dangerous_calls(tree):
+            return {
+                node.func.id if isinstance(node.func, ast.Name)
+                else node.func.attr if isinstance(node.func, ast.Attribute)
+                else ""
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+            } & forbidden_calls
+
+        if dangerous_calls(proposed_tree) - dangerous_calls(original_tree):
+            return False
+        if repair_category == "test_repair":
+            old_assertions = sum(isinstance(node, ast.Assert) for node in ast.walk(original_tree))
+            new_assertions = sum(isinstance(node, ast.Assert) for node in ast.walk(proposed_tree))
+            if new_assertions < old_assertions:
+                return False
+        return True
 
     @staticmethod
     def apply_patch_to_workspace(workspace_path: str, proposal: RepairProposal) -> bool:
@@ -181,8 +218,19 @@ class RepairAgent(BaseAgent):
         target_file = workspace_dir / proposal.target_file
         if not SecuritySandbox.is_safe_subpath(workspace_dir, target_file):
             raise ValueError("Target patch file escapes workspace boundary")
+        if not proposal.safety_checks_passed or not RepairAgent._ast_patch_is_safe(
+            proposal.original_code, proposal.proposed_code, proposal.repair_category
+        ):
+            raise ValueError("Patch failed apply-time AST safety checks")
 
-        target_file.parent.mkdir(parents=True, exist_ok=True)
+        if not target_file.is_file():
+            raise ValueError("Patch target does not exist in the isolated workspace")
+        current_code = target_file.read_text(
+            encoding="utf-8", errors="replace"
+        )
+        if current_code != proposal.original_code:
+            raise ValueError("Patch target changed after the proposal was generated")
+
         target_file.write_text(proposal.proposed_code, encoding="utf-8")
         proposal.status = "APPLIED"
         return True

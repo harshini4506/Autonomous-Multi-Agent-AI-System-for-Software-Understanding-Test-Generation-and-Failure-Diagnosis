@@ -46,7 +46,7 @@ class SecuritySandbox:
                     raise ValueError(f"Malicious zip entry detected (path traversal attempt): {member.filename}")
 
                 resolved_target = (target_dir / member_path).resolve()
-                if not str(resolved_target).startswith(str(target_dir)):
+                if not resolved_target.is_relative_to(target_dir):
                     raise ValueError(f"Malicious zip entry detected escaping target directory: {member.filename}")
 
                 # Check uncompressed size
@@ -62,7 +62,10 @@ class SecuritySandbox:
     @staticmethod
     def create_isolated_workspace(repo_disk_path: Path, workspace_id: str) -> Path:
         """
-        Create a disposable workspace copy of the repository to ensure non-destructive testing & repairs.
+        Create a disposable workspace copy for workspace isolation.
+
+        This copy is not an OS security sandbox: it does not restrict network access,
+        resource use, or child-process creation.
         """
         repo_disk_path = repo_disk_path.resolve()
         workspace_dir = (settings.WORKSPACES_DIR / workspace_id).resolve()
@@ -116,6 +119,6 @@ class SecuritySandbox:
         try:
             base_resolved = base_dir.resolve()
             target_resolved = target_path.resolve()
-            return str(target_resolved).startswith(str(base_resolved))
+            return target_resolved.is_relative_to(base_resolved)
         except Exception:
             return False

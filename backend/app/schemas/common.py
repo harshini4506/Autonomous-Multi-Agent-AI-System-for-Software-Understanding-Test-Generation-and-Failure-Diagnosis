@@ -154,6 +154,9 @@ class ExecutionStartRequest(BaseModel):
     run_type: str = "initial"  # initial, retest, verification, regression
     selected_test_ids: Optional[List[str]] = None
 
+class PipelineRunRequest(BaseModel):
+    auto_approve_repairs: bool = False
+
 class TestResultResponse(BaseModel):
     id: str
     execution_id: str
@@ -282,6 +285,7 @@ class SettingsSchema(BaseModel):
     ollama_model: str
     custom_api_base: str
     custom_model: str
+    has_custom_key: bool
     test_timeout_seconds: int
     max_repair_iterations: int
     isolation_mode: str

@@ -15,6 +15,9 @@ export const SettingsPage: React.FC = () => {
   const [anthropicModel, setAnthropicModel] = useState("claude-3-5-sonnet-20241022");
   const [ollamaUrl, setOllamaUrl] = useState("http://localhost:11434");
   const [ollamaModel, setOllamaModel] = useState("codellama");
+  const [customApiBase, setCustomApiBase] = useState("");
+  const [customApiKey, setCustomApiKey] = useState("");
+  const [customModel, setCustomModel] = useState("");
   const [timeoutSec, setTimeoutSec] = useState(60);
   const [maxRepairs, setMaxRepairs] = useState(3);
   const [loading, setLoading] = useState(false);
@@ -34,6 +37,8 @@ export const SettingsPage: React.FC = () => {
       setAnthropicModel(data.anthropic_model);
       setOllamaUrl(data.ollama_base_url);
       setOllamaModel(data.ollama_model);
+      setCustomApiBase(data.custom_api_base);
+      setCustomModel(data.custom_model);
       setTimeoutSec(data.test_timeout_seconds);
       setMaxRepairs(data.max_repair_iterations);
     } catch (err) {
@@ -54,10 +59,14 @@ export const SettingsPage: React.FC = () => {
         anthropic_model: anthropicModel,
         ollama_base_url: ollamaUrl,
         ollama_model: ollamaModel,
+        custom_api_base: customApiBase,
+        custom_api_key: customApiKey || undefined,
+        custom_model: customModel,
         test_timeout_seconds: timeoutSec,
         max_repair_iterations: maxRepairs,
       });
       setSettings(updated);
+      setCustomApiKey("");
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 3000);
     } catch (err: any) {
@@ -132,12 +141,13 @@ export const SettingsPage: React.FC = () => {
           )}
 
           {/* Provider Radios */}
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             {[
               { id: "mock", label: "Deterministic Research Mode", desc: "Zero API Key Required (Offline)" },
               { id: "openai", label: "OpenAI GPT-4o", desc: "Cloud API" },
               { id: "anthropic", label: "Anthropic Claude 3.5", desc: "Cloud API" },
               { id: "ollama", label: "Ollama Local LLM", desc: "Localhost HTTP" },
+              { id: "custom", label: "Custom OpenAI-Compatible", desc: "Custom endpoint" },
             ].map((p) => (
               <label
                 key={p.id}
@@ -229,6 +239,45 @@ export const SettingsPage: React.FC = () => {
                   type="text"
                   value={ollamaModel}
                   onChange={(e) => setOllamaModel(e.target.value)}
+                  className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500 font-mono"
+                />
+              </div>
+            </div>
+          )}
+
+          {llmProvider === "custom" && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">API Base URL</label>
+                <input
+                  type="url"
+                  value={customApiBase}
+                  onChange={(e) => setCustomApiBase(e.target.value)}
+                  placeholder="https://provider.example/v1"
+                  required
+                  className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">API Key (optional)</label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  placeholder={settings?.has_custom_key ? "••••••••••••••••••••••••" : "Provider API key"}
+                  className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500 font-mono"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">Leave blank to keep the saved key.</p>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Model Name</label>
+                <input
+                  type="text"
+                  value={customModel}
+                  onChange={(e) => setCustomModel(e.target.value)}
+                  placeholder="Model identifier"
+                  required
                   className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500 font-mono"
                 />
               </div>

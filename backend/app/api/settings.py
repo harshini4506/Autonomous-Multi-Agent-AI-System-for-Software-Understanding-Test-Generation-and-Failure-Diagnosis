@@ -17,6 +17,7 @@ async def get_settings():
         ollama_model=settings.OLLAMA_MODEL,
         custom_api_base=settings.CUSTOM_API_BASE,
         custom_model=settings.CUSTOM_MODEL,
+        has_custom_key=bool(settings.CUSTOM_API_KEY),
         test_timeout_seconds=settings.TEST_TIMEOUT_SECONDS,
         max_repair_iterations=settings.MAX_REPAIR_ITERATIONS,
         isolation_mode=settings.ISOLATION_MODE

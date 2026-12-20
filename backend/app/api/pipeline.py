@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.database.session import get_db, AsyncSessionLocal
 from backend.app.database.models import Repository
+from backend.app.schemas.common import PipelineRunRequest
 from backend.app.orchestrator.state_machine import orchestrator
 
 router = APIRouter(prefix="/repositories/{repo_id}", tags=["Autonomous Pipeline"])
@@ -9,7 +10,7 @@ router = APIRouter(prefix="/repositories/{repo_id}", tags=["Autonomous Pipeline"
 @router.post("/run-full-pipeline")
 async def run_full_pipeline(
     repo_id: str,
-    auto_approve_repairs: bool = True,
+    payload: PipelineRunRequest = PipelineRunRequest(),
     db: AsyncSession = Depends(get_db)
 ):
     repo = await db.get(Repository, repo_id)
@@ -20,7 +21,7 @@ async def run_full_pipeline(
     result = await orchestrator.execute_full_pipeline(
         session=db,
         repository=repo,
-        auto_approve_repairs=auto_approve_repairs
+        auto_approve_repairs=payload.auto_approve_repairs
     )
     return result
 

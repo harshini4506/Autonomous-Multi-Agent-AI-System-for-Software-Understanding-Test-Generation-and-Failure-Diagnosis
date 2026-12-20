@@ -76,10 +76,19 @@ export const App: React.FC = () => {
     if (!selectedRepo) return;
     setIsRunningPipeline(true);
     try {
-      const res = await api.runFullPipeline(selectedRepo.id, true);
+      const res = await api.runFullPipeline(selectedRepo.id);
+      if (res.status === "FAILED") {
+        throw new Error(res.error || "The autonomous pipeline failed");
+      }
+      if (res.status === "NEEDS_HUMAN_REVIEW") {
+        alert(
+          res.repair_blocked_reason ||
+            "The pipeline needs human review before it can safely repair this failure.",
+        );
+      }
       await loadRepositories();
       await loadRepoTelemetry(selectedRepo.id);
-      // Switch tab to Repair & Self-Healing or Dashboard to show the verified fix
+      // Show the repair proposal for review, or return to the dashboard if none was created.
       if (res.stages_completed?.includes("REPAIR")) {
         setCurrentTab("repair");
       } else {

@@ -14,6 +14,11 @@ async def verify_repair(repair_id: str, db: AsyncSession = Depends(get_db)):
     proposal = await db.get(RepairProposal, repair_id)
     if not proposal:
         raise HTTPException(status_code=404, detail="Repair proposal not found")
+    if proposal.status != "APPLIED":
+        raise HTTPException(
+            status_code=409,
+            detail="Only an applied repair proposal can be verified.",
+        )
 
     diagnosis = await db.get(FailureDiagnosis, proposal.diagnosis_id)
     if not diagnosis:

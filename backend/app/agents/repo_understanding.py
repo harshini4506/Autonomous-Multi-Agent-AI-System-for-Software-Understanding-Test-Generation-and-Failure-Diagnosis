@@ -2,9 +2,11 @@ import os
 import ast
 import uuid
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Dict, Any, List, Set
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
 from backend.app.database.models import (
@@ -14,7 +16,12 @@ from backend.app.rag.embedder import embedder
 from backend.app.rag.knowledge_graph import RepositoryKnowledgeGraph
 
 IGNORE_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv", ".pytest_cache", ".idea", ".vscode", "dist", "build"}
-IGNORE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".zip", ".tar", ".gz", ".pyc", ".pyd", ".so", ".dll", ".exe", ".pdf", ".lock"}
+IGNORE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".zip", ".tar", ".gz",
+    ".pyc", ".pyd", ".so", ".dll", ".exe", ".pdf", ".lock", ".pem", ".key",
+    ".sqlite", ".sqlite3", ".db", ".p12", ".pfx",
+}
+SENSITIVE_NAMES = {".env", ".env.local", ".env.production", ".env.development"}
 
 class RepositoryUnderstandingAgent(BaseAgent):
     def __init__(self):
@@ -34,14 +41,40 @@ class RepositoryUnderstandingAgent(BaseAgent):
         functionalities: List[Dict[str, Any]] = []
         uncertainty_warnings: List[str] = []
 
+        existing_result = await session.execute(
+            select(RepositoryFile).where(
+                RepositoryFile.repository_id == repository.id
+            )
+        )
+        existing_hashes = {
+            item.relative_path: item.content_hash
+            for item in existing_result.scalars().all()
+        }
+        await session.execute(
+            delete(RepositoryAnalysis).where(
+                RepositoryAnalysis.repository_id == repository.id
+            )
+        )
+        await session.execute(
+            delete(GraphRelationship).where(
+                GraphRelationship.repository_id == repository.id
+            )
+        )
+
         files_to_index: List[Path] = []
         for root, dirs, files in os.walk(repo_dir):
             dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
             for file_name in files:
                 ext = Path(file_name).suffix.lower()
-                if ext not in IGNORE_EXTS:
+                lowered_name = file_name.lower()
+                if (
+                    ext not in IGNORE_EXTS
+                    and lowered_name not in SENSITIVE_NAMES
+                    and not lowered_name.startswith(".env.")
+                ):
                     files_to_index.append(Path(root) / file_name)
 
+        seen_paths = set()
         for file_path in files_to_index:
             try:
                 rel_path = file_path.relative_to(repo_dir).as_posix()
@@ -57,10 +90,16 @@ class RepositoryUnderstandingAgent(BaseAgent):
             line_count = len(lines)
             size_bytes = len(content.encode("utf-8"))
             content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            seen_paths.add(rel_path)
+            unchanged = existing_hashes.get(rel_path) == content_hash
             total_files += 1
             total_loc += line_count
 
-            is_test = "test" in rel_path.lower()
+            relative = Path(rel_path)
+            is_test = (
+                relative.name.lower().startswith("test_")
+                or any(part.lower() == "tests" for part in relative.parts)
+            )
             lang = self._detect_language(file_path.name)
 
             ast_summary = {"functions": [], "classes": [], "imports": [], "routes": []}
@@ -70,46 +109,88 @@ class RepositoryUnderstandingAgent(BaseAgent):
                 kg.add_file_node(rel_path, line_count, lang)
                 try:
                     tree = ast.parse(content, filename=rel_path)
-                    ast_summary = self._extract_python_ast(tree, rel_path, lines, kg, detected_apis, detected_frameworks)
+                    ast_summary = self._extract_python_ast(
+                        tree, rel_path, kg, detected_apis, detected_frameworks
+                    )
+                    functionalities.extend(
+                        {
+                            "name": item["name"],
+                            "description": item["docstring"] or f"Python function {item['name']}.",
+                            "target_file": rel_path,
+                            "target_symbol": item["name"],
+                            "args": item["args"],
+                            "docstring": item["docstring"],
+                            "category": "functional",
+                        }
+                        for item in ast_summary["functions"]
+                        if not item["name"].startswith("_")
+                    )
                 except SyntaxError as e:
                     uncertainty_warnings.append(f"Syntax error in {rel_path}: {e.msg} at line {e.lineno}")
                 except Exception as e:
                     uncertainty_warnings.append(f"Failed to parse AST for {rel_path}: {str(e)}")
             elif lang in {"HTML", "JavaScript", "JavaScript React", "TypeScript", "TypeScript React"}:
-                functionalities.extend(self._extract_frontend_functionalities(rel_path, content, lang))
+                functionalities.extend(
+                    self._extract_frontend_functionalities(rel_path, content)
+                )
 
-            # Store repository file record
-            repo_file = RepositoryFile(
-                id=str(uuid.uuid4()),
-                repository_id=repository.id,
-                relative_path=rel_path,
-                file_type="test" if is_test else ("code" if lang in ["Python", "JavaScript", "TypeScript"] else "doc"),
-                language=lang,
-                size_bytes=size_bytes,
-                line_count=line_count,
-                content_hash=content_hash,
-                is_test_file=is_test,
-                ast_summary=ast_summary
-            )
-            session.add(repo_file)
-
-            # Chunk file for RAG embeddings
-            chunks = self._chunk_file(rel_path, content, lines, ast_summary, lang)
-            for chunk_data in chunks:
-                vec = embedder.embed_text(chunk_data["content"])
-                kc = KnowledgeChunk(
+            if not unchanged:
+                await session.execute(
+                    delete(RepositoryFile).where(
+                        RepositoryFile.repository_id == repository.id,
+                        RepositoryFile.relative_path == rel_path,
+                    )
+                )
+                await session.execute(
+                    delete(KnowledgeChunk).where(
+                        KnowledgeChunk.repository_id == repository.id,
+                        KnowledgeChunk.file_path == rel_path,
+                    )
+                )
+                repo_file = RepositoryFile(
                     id=str(uuid.uuid4()),
                     repository_id=repository.id,
-                    file_path=rel_path,
-                    symbol_name=chunk_data.get("symbol_name", ""),
-                    start_line=chunk_data.get("start_line", 1),
-                    end_line=chunk_data.get("end_line", 1),
-                    chunk_type=chunk_data.get("chunk_type", "function"),
-                    content=chunk_data["content"],
-                    content_hash=hashlib.sha256(chunk_data["content"].encode()).hexdigest(),
-                    embedding_vector=vec
+                    relative_path=rel_path,
+                    file_type="test" if is_test else ("code" if lang in ["Python", "JavaScript", "TypeScript"] else "doc"),
+                    language=lang,
+                    size_bytes=size_bytes,
+                    line_count=line_count,
+                    content_hash=content_hash,
+                    is_test_file=is_test,
+                    ast_summary=ast_summary,
                 )
-                session.add(kc)
+                session.add(repo_file)
+
+                chunks = self._chunk_file(rel_path, lines, ast_summary, lang)
+                for chunk_data in chunks:
+                    vec = embedder.embed_text(chunk_data["content"])
+                    session.add(KnowledgeChunk(
+                        id=str(uuid.uuid4()),
+                        repository_id=repository.id,
+                        file_path=rel_path,
+                        symbol_name=chunk_data.get("symbol_name", ""),
+                        start_line=chunk_data.get("start_line", 1),
+                        end_line=chunk_data.get("end_line", 1),
+                        chunk_type=chunk_data.get("chunk_type", "function"),
+                        content=chunk_data["content"],
+                        content_hash=hashlib.sha256(chunk_data["content"].encode()).hexdigest(),
+                        embedding_vector=vec,
+                    ))
+
+        stale_paths = set(existing_hashes) - seen_paths
+        if stale_paths:
+            await session.execute(
+                delete(RepositoryFile).where(
+                    RepositoryFile.repository_id == repository.id,
+                    RepositoryFile.relative_path.in_(stale_paths),
+                )
+            )
+            await session.execute(
+                delete(KnowledgeChunk).where(
+                    KnowledgeChunk.repository_id == repository.id,
+                    KnowledgeChunk.file_path.in_(stale_paths),
+                )
+            )
 
         # Detect Frameworks from files
         if any("fastapi" in f.lower() for f in detected_frameworks) or any("fastapi" in c.lower() for c in detected_apis):
@@ -123,10 +204,10 @@ class RepositoryUnderstandingAgent(BaseAgent):
                     detected_frameworks.add(fw)
 
         # Infer key functionalities
-        functionalities = self._infer_functionalities(detected_apis, files_to_index, repo_dir) + functionalities
+        functionalities = self._infer_functionalities(detected_apis) + functionalities
 
         # Save Knowledge Graph edges to database
-        nodes, edges = kg.to_schema()
+        _, edges = kg.to_schema()
         for edge in edges:
             session.add(GraphRelationship(
                 id=str(uuid.uuid4()),
@@ -155,7 +236,7 @@ class RepositoryUnderstandingAgent(BaseAgent):
             architecture_summary=arch_summary,
             detected_apis=detected_apis,
             detected_functionalities=functionalities,
-            detected_test_command="pytest -v --tb=short",
+            detected_test_command=self._detect_test_command(repo_dir),
             uncertainty_warnings=uncertainty_warnings,
             status="COMPLETED"
         )
@@ -175,6 +256,42 @@ class RepositoryUnderstandingAgent(BaseAgent):
         )
 
         return analysis
+
+    @staticmethod
+    def _detect_test_command(repo_dir: Path) -> str:
+        package_file = repo_dir / "package.json"
+        if package_file.is_file():
+            try:
+                package = json.loads(package_file.read_text(encoding="utf-8"))
+                if package.get("scripts", {}).get("test"):
+                    if (repo_dir / "pnpm-lock.yaml").exists():
+                        return "pnpm test"
+                    if (repo_dir / "yarn.lock").exists():
+                        return "yarn test"
+                    return "npm test"
+            except (OSError, json.JSONDecodeError):
+                pass
+        if (repo_dir / "pom.xml").exists():
+            return "mvn test"
+        if (repo_dir / "gradlew.bat").exists():
+            return "gradlew.bat test"
+        if (repo_dir / "build.gradle").exists() or (repo_dir / "build.gradle.kts").exists():
+            return "gradle test"
+        if (repo_dir / "go.mod").is_file():
+            return "go test ./..."
+        if any((repo_dir / name).exists() for name in ("pytest.ini", "tox.ini")):
+            return "python -m pytest -v --tb=short"
+        pyproject = repo_dir / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                if "pytest" in pyproject.read_text(encoding="utf-8").lower():
+                    return "python -m pytest -v --tb=short"
+            except OSError:
+                pass
+        if (repo_dir / "tests").is_dir():
+            if any(path.name.startswith("test_") and path.suffix == ".py" for path in (repo_dir / "tests").rglob("*")):
+                return "python -m pytest -v --tb=short"
+        return "Not detected"
 
     def _detect_language(self, filename: str) -> str:
         ext = Path(filename).suffix.lower()
@@ -199,7 +316,6 @@ class RepositoryUnderstandingAgent(BaseAgent):
         self,
         tree: ast.AST,
         rel_path: str,
-        lines: List[str],
         kg: RepositoryKnowledgeGraph,
         detected_apis: List[Dict[str, Any]],
         detected_frameworks: Set[str]
@@ -208,7 +324,53 @@ class RepositoryUnderstandingAgent(BaseAgent):
         classes = []
         imports = []
         routes = []
+        router_prefixes: Dict[str, str] = {}
+        included_prefixes: Dict[str, str] = {}
 
+        for candidate in ast.walk(tree):
+            assigned_names = []
+            call = None
+            if isinstance(candidate, ast.Assign) and isinstance(candidate.value, ast.Call):
+                assigned_names = [
+                    target.id for target in candidate.targets
+                    if isinstance(target, ast.Name)
+                ]
+                call = candidate.value
+            elif isinstance(candidate, ast.AnnAssign) and isinstance(candidate.value, ast.Call):
+                if isinstance(candidate.target, ast.Name):
+                    assigned_names = [candidate.target.id]
+                call = candidate.value
+            if call and isinstance(call.func, ast.Name) and call.func.id == "APIRouter":
+                prefix_arg = next(
+                    (
+                        keyword.value.value for keyword in call.keywords
+                        if keyword.arg == "prefix"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ),
+                    "",
+                )
+                for assigned_name in assigned_names:
+                    router_prefixes[assigned_name] = prefix_arg
+            if (
+                isinstance(candidate, ast.Call)
+                and isinstance(candidate.func, ast.Attribute)
+                and candidate.func.attr == "include_router"
+                and candidate.args
+                and isinstance(candidate.args[0], ast.Name)
+            ):
+                prefix_arg = next(
+                    (
+                        keyword.value.value for keyword in candidate.keywords
+                        if keyword.arg == "prefix"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ),
+                    "",
+                )
+                included_prefixes[candidate.args[0].id] = prefix_arg
+
+        pending_calls = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -230,11 +392,14 @@ class RepositoryUnderstandingAgent(BaseAgent):
                     "name": node.name,
                     "start_line": node.lineno,
                     "end_line": end_line,
-                    "methods": [n.name for n in node.body if isinstance(n, ast.FunctionDef)]
+                    "methods": [
+                        n.name for n in node.body
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    ]
                 })
                 kg.add_class_node(node.name, rel_path, node.lineno, end_line)
 
-            elif isinstance(node, ast.FunctionDef):
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 end_line = getattr(node, "end_lineno", node.lineno)
                 docstring = ast.get_docstring(node) or ""
                 fn_info = {
@@ -246,6 +411,17 @@ class RepositoryUnderstandingAgent(BaseAgent):
                 }
                 functions.append(fn_info)
                 kg.add_function_node(node.name, rel_path, node.lineno, end_line)
+                for child in ast.walk(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and child is not node:
+                        continue
+                    if isinstance(child, ast.Call):
+                        called_name = (
+                            child.func.id if isinstance(child.func, ast.Name)
+                            else child.func.attr if isinstance(child.func, ast.Attribute)
+                            else ""
+                        )
+                        if called_name:
+                            pending_calls.append((node.name, called_name))
 
                 # Check for FastAPI / Flask route decorators
                 for dec in node.decorator_list:
@@ -255,8 +431,18 @@ class RepositoryUnderstandingAgent(BaseAgent):
                             route_path = "/"
                             if dec.args and isinstance(dec.args[0], ast.Constant):
                                 route_path = str(dec.args[0].value)
+                            router_name = (
+                                dec.func.value.id
+                                if isinstance(dec.func.value, ast.Name)
+                                else ""
+                            )
+                            route_prefix = self._join_route_paths(
+                                included_prefixes.get(router_name, ""),
+                                router_prefixes.get(router_name, ""),
+                                route_path,
+                            )
                             route_entry = {
-                                "path": route_path,
+                                "path": route_prefix,
                                 "method": method,
                                 "handler": node.name,
                                 "file": rel_path,
@@ -267,6 +453,9 @@ class RepositoryUnderstandingAgent(BaseAgent):
                             kg.add_route_node(route_path, method, node.name, rel_path)
                             detected_frameworks.add("FastAPI")
 
+        for caller, called in pending_calls:
+            kg.add_call_edge(caller, rel_path, called)
+
         return {
             "functions": functions,
             "classes": classes,
@@ -274,10 +463,14 @@ class RepositoryUnderstandingAgent(BaseAgent):
             "routes": routes
         }
 
+    @staticmethod
+    def _join_route_paths(*parts: str) -> str:
+        normalized = [part.strip("/") for part in parts if part and part != "/"]
+        return "/" + "/".join(normalized) if normalized else "/"
+
     def _chunk_file(
         self,
         rel_path: str,
-        content: str,
         lines: List[str],
         ast_summary: Dict[str, Any],
         lang: str
@@ -328,8 +521,6 @@ class RepositoryUnderstandingAgent(BaseAgent):
     def _infer_functionalities(
         self,
         apis: List[Dict[str, Any]],
-        files: List[Path],
-        repo_dir: Path
     ) -> List[Dict[str, Any]]:
         funcs = []
         # Add API routes as primary functionalities
@@ -341,33 +532,12 @@ class RepositoryUnderstandingAgent(BaseAgent):
                 "category": "api"
             })
 
-        # Search for core domain services or utilities
-        for f in files:
-            p_str = f.as_posix().lower()
-            if any(term in p_str for term in ["service", "util", "calc", "order", "cart", "auth", "math"]):
-                rel = f.relative_to(repo_dir).as_posix()
-                funcs.append({
-                    "name": f"Module {Path(rel).stem.replace('_', ' ').title()}",
-                    "description": f"Domain business logic in {rel}",
-                    "target_file": rel,
-                    "category": "functional"
-                })
-
-        if not funcs:
-            funcs.append({
-                "name": "Core Module Logic",
-                "description": "Primary functions and validation routines in repository",
-                "target_file": files[0].name if files else "main.py",
-                "category": "functional"
-            })
-
         return funcs
 
     def _extract_frontend_functionalities(
         self,
         rel_path: str,
         content: str,
-        lang: str,
     ) -> List[Dict[str, Any]]:
         """Create page and field inventory entries for common HTML/React forms."""
         has_page_surface = bool(re.search(
