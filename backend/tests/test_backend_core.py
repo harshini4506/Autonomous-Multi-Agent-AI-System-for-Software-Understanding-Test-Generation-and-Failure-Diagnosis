@@ -40,12 +40,17 @@ from backend.app.agents.repo_understanding import RepositoryUnderstandingAgent
 from backend.app.agents.diagnosis import FailureDiagnosisAgent
 from backend.app.rag.knowledge_graph import RepositoryKnowledgeGraph
 from backend.app.api.repairs import approve_repair_proposal, propose_repair
+from backend.app.api.repositories import import_git_repository
 from backend.app.api.settings import get_settings
 from backend.app.api.verification import verify_repair
 from backend.app.api.pipeline import router as pipeline_router
 from backend.app.database.session import get_db
 from backend.app.orchestrator.state_machine import WorkflowOrchestrator, orchestrator
-from backend.app.schemas.common import PipelineRunRequest, RepairApprovalRequest
+from backend.app.schemas.common import (
+    PipelineRunRequest,
+    RepairApprovalRequest,
+    RepositoryImportGit,
+)
 
 @pytest.mark.asyncio
 async def test_settings_report_custom_key_presence_without_exposing_key(monkeypatch):
@@ -772,3 +777,51 @@ async def test_llm_deterministic_fallback():
     assert adapter.last_call_metrics["output_path"] == "fallback"
     assert adapter.last_call_metrics["provider"] == "mock"
     assert adapter.last_call_metrics["prompt_tokens"] > 0
+
+@pytest.mark.asyncio
+async def test_git_import_clones_to_short_temp_path_then_moves_repository(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "REPOS_DIR", tmp_path / "repositories")
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        clone_dir = Path(command[-1])
+        assert kwargs["timeout"] == 120
+        if "-b" in command:
+            clone_dir.mkdir(parents=True)
+            (clone_dir / ".git").mkdir()
+            return SimpleNamespace(returncode=1, stderr="branch not found")
+
+        clone_dir.mkdir(parents=True)
+        (clone_dir / ".git").mkdir()
+        (clone_dir / "README.md").write_text("sample", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    class FakeSession:
+        def add(self, repository):
+            self.repository = repository
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, repository):
+            pass
+
+    monkeypatch.setattr("backend.app.api.repositories.subprocess.run", fake_run)
+
+    response = await import_git_repository(
+        RepositoryImportGit(
+            name="sample-repository",
+            git_url="https://github.com/example/sample.git",
+            branch="main",
+        ),
+        FakeSession(),
+    )
+
+    assert len(commands) == 2
+    assert "-b" in commands[0]
+    assert "-b" not in commands[1]
+    assert commands[0][1:4] == ["clone", "-c", "core.longpaths=true"]
+    assert Path(commands[0][-1]).name == "repository"
+    assert Path(commands[0][-1]).parent != settings.REPOS_DIR
+    assert Path(response.disk_path, "README.md").read_text(encoding="utf-8") == "sample"

@@ -3,6 +3,7 @@ import shutil
 import uuid
 import zipfile
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status
@@ -96,18 +97,30 @@ async def import_git_repository(
 
     repo_id = str(uuid.uuid4())
     target_disk_dir = (settings.REPOS_DIR / repo_id).resolve()
-    target_disk_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        # Run git clone with depth 1
-        cmd = ["git", "clone", "--depth", "1", "-b", payload.branch or "main", git_url, str(target_disk_dir)]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if res.returncode != 0:
-            # Try without branch
-            cmd = ["git", "clone", "--depth", "1", git_url, str(target_disk_dir)]
+        # Clone from a short temporary path to avoid Git for Windows' GIT_DIR limit.
+        with tempfile.TemporaryDirectory(prefix="repo-clone-") as temp_dir:
+            clone_dir = Path(temp_dir) / "repository"
+            cmd = [
+                "git", "clone", "-c", "core.longpaths=true", "--depth", "1",
+                "-b", payload.branch or "main", git_url, str(clone_dir),
+            ]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             if res.returncode != 0:
-                raise HTTPException(status_code=400, detail=f"Git clone failed: {res.stderr}")
+                shutil.rmtree(clone_dir, ignore_errors=True)
+                cmd = [
+                    "git", "clone", "-c", "core.longpaths=true", "--depth", "1",
+                    git_url, str(clone_dir),
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if res.returncode != 0:
+                    raise HTTPException(status_code=400, detail=f"Git clone failed: {res.stderr.strip()}")
+            target_disk_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(clone_dir), str(target_disk_dir))
+    except HTTPException:
+        shutil.rmtree(target_disk_dir, ignore_errors=True)
+        raise
     except subprocess.TimeoutExpired:
         shutil.rmtree(target_disk_dir, ignore_errors=True)
         raise HTTPException(status_code=408, detail="Git clone operation timed out")

@@ -22,7 +22,6 @@ export const ReposPage: React.FC<ReposPageProps> = ({
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
   const [gitUrl, setGitUrl] = useState("");
-  const [gitBranch, setGitBranch] = useState("main");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -81,7 +80,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
           ? file ? `${repositoryName} (Git)` : repositoryName
           : urlName;
         try {
-          const repo = await api.importGit(gitName, repositoryUrl, gitBranch);
+          const repo = await api.importGit(gitName, repositoryUrl);
           importedRepositories.push(repo);
           successMessages.push(`Git repository '${repo.name}' was cloned successfully.`);
         } catch (err: unknown) {
@@ -163,7 +162,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
         <form onSubmit={handleImport} className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">Repository Name (Optional)</label>
+              <label className="block text-xs font-medium text-slate-300 mb-1">Repository Name</label>
               <input
                 type="text"
                 value={name}
@@ -173,7 +172,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">ZIP File Archive (Optional)</label>
+              <label className="block text-xs font-medium text-slate-300 mb-1">ZIP File Archive</label>
               <input
                 type="file"
                 accept=".zip"
@@ -181,27 +180,17 @@ export const ReposPage: React.FC<ReposPageProps> = ({
                 className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-1.5 text-xs text-slate-400 file:mr-3 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:bg-surface-raised file:text-primary-300 hover:file:bg-slate-700"
               />
             </div>
-            <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="md:col-span-2">
                 <label className="flex items-center gap-1.5 text-xs font-medium text-slate-300 mb-1">
                   <GitBranch className="w-3.5 h-3.5" />
-                  GitHub / Git Repository URL (Optional)
+                  GitHub / Git Repository URL
                 </label>
                 <input
                   type="text"
                   value={gitUrl}
                   onChange={(e) => setGitUrl(e.target.value)}
                   placeholder="https://github.com/org/repo"
-                  className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">Branch</label>
-                <input
-                  type="text"
-                  value={gitBranch}
-                  onChange={(e) => setGitBranch(e.target.value)}
-                  placeholder="main"
                   className="w-full bg-[#05080f] border border-border rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500"
                 />
               </div>
