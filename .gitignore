@@ -6,6 +6,10 @@
 **/.mypy_cache/
 **/.ruff_cache/
 **/.git/
+**/dist/
+**/build/
+**/.coverage*
+**/htmlcov/
 **/.env
 **/.env.*
 !.env.example
@@ -19,3 +23,8 @@
 **/secrets.json
 **/users.json
 backend/data/platform.db
+backend/data/repositories/
+backend/data/workspaces/
+backend/data/evidence/
+backend/data/reports/
+backend/data/*_upload.zip

@@ -198,6 +198,19 @@ Major/
 
 ## 6. Installation & Quick Start
 
+### Clone the repository
+
+The GitHub repository is public; no GitHub account or Git LFS installation is needed to clone the application:
+
+```bash
+git clone https://github.com/harshini4506/Autonomous-Multi-Agent-AI-System-for-Software-Understanding-Test-Generation-and-Failure-Diagnosis.git
+cd Autonomous-Multi-Agent-AI-System-for-Software-Understanding-Test-Generation-and-Failure-Diagnosis
+```
+
+Uploaded repositories, generated workspaces, reports, and the local database are runtime data.
+They are created locally and are intentionally excluded from Git so they are not downloaded by
+every contributor.
+
 ### Prerequisites
 - Python 3.12+
 - Node.js v20+ and npm
@@ -218,7 +231,7 @@ pip install -r backend/requirements.txt
 ### 2. Frontend Setup
 ```bash
 cd frontend
-npm install
+npm ci
 cd ..
 ```
 
