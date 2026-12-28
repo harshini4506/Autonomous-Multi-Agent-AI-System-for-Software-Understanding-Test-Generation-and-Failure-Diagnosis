@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Repository } from "../types/api";
+import { PipelineResult, Repository } from "../types/api";
 import { api } from "../services/api";
 import { StatusBadge } from "../components/StatusBadge";
 import {
@@ -10,14 +10,23 @@ interface ReposPageProps {
   repositories: Repository[];
   selectedRepo: Repository | null;
   onSelectRepo: (repo: Repository) => void;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void>;
+  onNavigateToTab: (tab: "execution" | "repair", proposalId?: string) => void;
 }
+
+const formatTestSummary = (pipeline: PipelineResult) => {
+  const summary = pipeline.test_summary;
+  return summary
+    ? ` Test results: ${summary.passed} passed, ${summary.failed} failed, ${summary.errored} errored, ${summary.skipped} skipped (${summary.total} total).`
+    : "";
+};
 
 export const ReposPage: React.FC<ReposPageProps> = ({
   repositories,
   selectedRepo,
   onSelectRepo,
   onRefresh,
+  onNavigateToTab,
 }) => {
   const [file, setFile] = useState<File | null>(null);
   const [gitUrl, setGitUrl] = useState("");
@@ -27,13 +36,16 @@ export const ReposPage: React.FC<ReposPageProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
   const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
     const repositoryUrl = gitUrl.trim();
 
     if (!file && !repositoryUrl) {
-      setError("Select a .zip archive, enter a Git repository URL, or provide both.");
+      setError(
+        "Select a .zip archive or enter a Git repository URL. You may provide both only for the same project; different projects cannot be analyzed together.",
+      );
       return;
     }
     if (file && !file.name.toLowerCase().endsWith(".zip")) {
@@ -48,43 +60,71 @@ export const ReposPage: React.FC<ReposPageProps> = ({
     const importedRepositories: Repository[] = [];
     const successMessages: string[] = [];
     const errors: string[] = [];
+    let navigateToTab: "execution" | "repair" | null = null;
+    let navigateToProposalId: string | undefined;
 
     try {
-      if (file) {
-        const archiveName = file.name.replace(/\.zip$/i, "");
-        const zipName = repositoryUrl ? `${archiveName} (ZIP)` : archiveName;
+      if (file && repositoryUrl) {
         try {
-          const repo = await api.uploadZip(file, zipName);
+          const archiveName = file.name.replace(/\.zip$/i, "");
+          const repo = await api.importRepositoryPair(file, repositoryUrl, archiveName);
           importedRepositories.push(repo);
           const pipeline = await api.runFullPipeline(repo.id);
           if (pipeline.status === "FAILED") {
             throw new Error(pipeline.error || "The autonomous pipeline failed");
           }
+          navigateToTab = pipeline.repair_proposal_id ? "repair" : "execution";
+          navigateToProposalId = pipeline.repair_proposal_id;
           successMessages.push(
             pipeline.status === "NEEDS_HUMAN_REVIEW"
-              ? `ZIP repository '${repo.name}' was processed, but repairs were paused: ${pipeline.repair_blocked_reason}`
-              : `ZIP repository '${repo.name}' was uploaded, analyzed, and processed through test generation.`,
+              ? `The ZIP and Git sources matched. '${repo.name}' was processed, but repairs were paused: ${pipeline.repair_blocked_reason || "human review is required"}.${formatTestSummary(pipeline)}`
+              : pipeline.status === "AWAITING_APPROVAL"
+                ? `The ZIP and Git sources matched. '${repo.name}' was processed and a repair is waiting for your approval.${formatTestSummary(pipeline)}`
+              : `The ZIP and Git sources matched. '${repo.name}' was imported and processed as one project.${formatTestSummary(pipeline)}`,
+          );
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : "Import failed";
+          errors.push(`Project identity check: ${message}`);
+        }
+      } else if (file) {
+        const archiveName = file.name.replace(/\.zip$/i, "");
+        try {
+          const repo = await api.uploadZip(file, archiveName);
+          importedRepositories.push(repo);
+          const pipeline = await api.runFullPipeline(repo.id);
+          if (pipeline.status === "FAILED") {
+            throw new Error(pipeline.error || "The autonomous pipeline failed");
+          }
+          navigateToTab = pipeline.repair_proposal_id ? "repair" : "execution";
+          navigateToProposalId = pipeline.repair_proposal_id;
+          successMessages.push(
+            pipeline.status === "NEEDS_HUMAN_REVIEW"
+              ? `ZIP repository '${repo.name}' was processed, but repairs were paused: ${pipeline.repair_blocked_reason || "human review is required"}.${formatTestSummary(pipeline)}`
+              : pipeline.status === "AWAITING_APPROVAL"
+                ? `ZIP repository '${repo.name}' was processed and a repair is waiting for your approval.${formatTestSummary(pipeline)}`
+              : `ZIP repository '${repo.name}' was uploaded, analyzed, and processed.${formatTestSummary(pipeline)}`,
           );
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "Import failed";
           errors.push(`ZIP import: ${message}`);
         }
-      }
-
-      if (repositoryUrl) {
+      } else if (repositoryUrl) {
         const urlName = repositoryUrl.replace(/\/+$/, "").split("/").pop()?.replace(/\.git$/i, "") || "git-repo";
-        const gitName = file ? `${urlName} (Git)` : urlName;
         try {
-          const repo = await api.importGit(gitName, repositoryUrl);
+          const repo = await api.importGit(urlName, repositoryUrl);
           importedRepositories.push(repo);
           const pipeline = await api.runFullPipeline(repo.id);
           if (pipeline.status === "FAILED") {
             throw new Error(pipeline.error || "The autonomous pipeline failed");
           }
+          navigateToTab = pipeline.repair_proposal_id ? "repair" : "execution";
+          navigateToProposalId = pipeline.repair_proposal_id;
           successMessages.push(
             pipeline.status === "NEEDS_HUMAN_REVIEW"
-              ? `Git repository '${repo.name}' was analyzed, but repairs were paused: ${pipeline.repair_blocked_reason}`
-              : `Git repository '${repo.name}' was cloned, analyzed, and processed through test generation.`,
+              ? `Git repository '${repo.name}' was analyzed, but repairs were paused: ${pipeline.repair_blocked_reason || "human review is required"}.${formatTestSummary(pipeline)}`
+              : pipeline.status === "AWAITING_APPROVAL"
+                ? `Git repository '${repo.name}' was processed and a repair is waiting for your approval.${formatTestSummary(pipeline)}`
+              : `Git repository '${repo.name}' was cloned, analyzed, and processed.${formatTestSummary(pipeline)}`,
           );
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "Import failed";
@@ -98,11 +138,14 @@ export const ReposPage: React.FC<ReposPageProps> = ({
         if (file && importedRepositories.some((repo) => repo.source_type === "zip")) {
           setFile(null);
         }
-        if (repositoryUrl && importedRepositories.some((repo) => repo.source_type === "git")) {
+        if (repositoryUrl && importedRepositories.length > 0) {
           setGitUrl("");
         }
-        onRefresh();
         onSelectRepo(importedRepositories[0]);
+        await onRefresh();
+        if (navigateToTab) {
+          onNavigateToTab(navigateToTab, navigateToProposalId);
+        }
       }
     } finally {
       setLoading(false);
@@ -112,18 +155,27 @@ export const ReposPage: React.FC<ReposPageProps> = ({
   const handleDelete = async (id: string, repoName: string) => {
     setDeleteTarget({ id, name: repoName });
     setDeleteConfirmation("");
+    setDeleteError("");
   };
 
   const confirmDelete = async () => {
     if (!deleteTarget || deleteConfirmation !== "DELETE") return;
     setDeleteLoading(true);
+    setDeleteError("");
     try {
-      await api.deleteRepository(deleteTarget.id);
+      const result = await api.deleteRepository(deleteTarget.id);
+      setSuccess(
+        !result.repository_deleted
+          ? `Repository '${deleteTarget.name}' was already deleted.`
+          : result.storage_deleted
+          ? `Repository '${deleteTarget.name}' and its stored files were deleted.`
+          : `Repository '${deleteTarget.name}' and its workflow data were deleted. Source files outside AUTONOMA's managed storage were left untouched.`,
+      );
       setDeleteTarget(null);
       setDeleteConfirmation("");
       onRefresh();
-    } catch (err: any) {
-      alert(`Delete failed: ${err.message}`);
+    } catch (err: unknown) {
+      setDeleteError(err instanceof Error ? err.message : "Unable to delete this repository.");
     } finally {
       setDeleteLoading(false);
     }
@@ -143,7 +195,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
         <div className="border-b border-border pb-3 mb-4">
           <h3 className="text-sm font-semibold text-slate-200">Import a Repository</h3>
           <p className="mt-1 text-xs text-slate-400">
-            Provide a ZIP archive, a GitHub/Git URL, or both. Each imported repository runs through analysis and test generation.
+            Provide a ZIP archive or Git URL. You may provide both only for the same project; AUTONOMA compares their files and analyzes the project once.
           </p>
         </div>
 
@@ -198,10 +250,11 @@ export const ReposPage: React.FC<ReposPageProps> = ({
                     </div>
                     <p className="mt-3 text-xs leading-relaxed text-slate-300">
                       This permanently deletes <span className="font-semibold text-white">{deleteTarget.name}</span>,
-                      including completed analysis, generated tests, execution data, and stored files.
+                      including completed analysis, generated tests, and execution data. Files are deleted only
+                      when stored inside AUTONOMA's managed repository directory; files elsewhere are preserved.
                     </p>
                   </div>
-                  <button type="button" onClick={() => setDeleteTarget(null)} className="text-slate-500 hover:text-slate-200" aria-label="Close delete dialog">
+                  <button type="button" onClick={() => { setDeleteTarget(null); setDeleteError(""); }} className="text-slate-500 hover:text-slate-200" aria-label="Close delete dialog">
                     <X className="w-4 h-4" />
                   </button>
                 </div>
@@ -217,8 +270,11 @@ export const ReposPage: React.FC<ReposPageProps> = ({
                   placeholder="DELETE"
                   className="mt-2 w-full rounded-lg border border-border bg-[#05080f] px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:ring-1 focus:ring-rose-500"
                 />
+                {deleteError && (
+                  <p role="alert" className="mt-2 text-xs text-rose-300">{deleteError}</p>
+                )}
                 <div className="mt-5 flex justify-end gap-2">
-                  <button type="button" onClick={() => setDeleteTarget(null)} className="rounded-lg border border-border px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-surface-raised">
+                  <button type="button" onClick={() => { setDeleteTarget(null); setDeleteError(""); }} className="rounded-lg border border-border px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-surface-raised">
                     Cancel
                   </button>
                   <button
@@ -244,7 +300,7 @@ export const ReposPage: React.FC<ReposPageProps> = ({
               disabled={loading}
               className="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 text-xs font-semibold transition-all disabled:opacity-50"
             >
-              {loading ? "Importing & Processing..." : "Import & Run Pipeline"}
+              {loading ? "Extracting, analyzing & testing..." : "Import & Run Pipeline"}
             </button>
           </div>
         </form>

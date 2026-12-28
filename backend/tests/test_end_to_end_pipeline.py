@@ -1,4 +1,5 @@
 import pytest
+import pytest_asyncio
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ if str(root_dir) not in sys.path:
 from backend.app.config import settings
 from backend.app.database.session import init_db, AsyncSessionLocal
 from backend.app.database.models import Repository, TestCase, TestPlan, TestExecution
+from backend.app.api.repositories import delete_repository
 from backend.app.agents.repo_understanding import RepositoryUnderstandingAgent
 from backend.app.agents.planning import AIPlanningAgent
 from backend.app.agents.generation import TestGenerationAgent
@@ -17,13 +19,24 @@ from backend.app.agents.diagnosis import FailureDiagnosisAgent
 from backend.app.agents.repair import RepairAgent
 from backend.app.rag.retriever import CodeRetriever
 
+
+@pytest_asyncio.fixture
+async def cleanup_e2e_repository_records():
+    repository_ids = []
+    yield repository_ids
+    async with AsyncSessionLocal() as session:
+        for repository_id in repository_ids:
+            await delete_repository(repository_id, session)
+
+
 @pytest.mark.asyncio
-async def test_full_autonomous_testing_and_self_healing_workflow():
+async def test_full_autonomous_testing_and_self_healing_workflow(cleanup_e2e_repository_records):
     await init_db()
 
     async with AsyncSessionLocal() as session:
         import uuid
         repo_id = f"test-e2e-{uuid.uuid4().hex[:8]}"
+        cleanup_e2e_repository_records.append(repo_id)
         # 1. Setup repository pointing to sample_repos/fastapi_ecommerce
         sample_path = (settings.BASE_DIR / "sample_repos" / "fastapi_ecommerce").resolve()
         assert sample_path.exists(), "Sample repository path must exist"
@@ -63,8 +76,17 @@ async def test_full_autonomous_testing_and_self_healing_workflow():
         agent_gen = TestGenerationAgent()
         cases = await agent_gen.run(session, repo, plan)
         assert len(cases) > 0
-        assert any(c.syntax_valid for c in cases), "At least one documented behavior should produce a test"
-        assert all(not c.is_approved for c in cases), "Generated tests require human approval"
+        source_cases = [
+            case for case in cases
+            if any(
+                reference.get("origin") == "repository_test"
+                for reference in case.source_references or []
+            )
+        ]
+        generated_cases = [case for case in cases if case not in source_cases]
+        assert any(c.syntax_valid for c in cases), "Existing or generated tests should be executable"
+        assert all(c.is_approved for c in source_cases)
+        assert all(not c.is_approved for c in generated_cases), "New tests require explicit approval"
 
         # 6. Agent 4: Isolated Execution & Coverage Tracing
         agent_exec = TestExecutionAgent()

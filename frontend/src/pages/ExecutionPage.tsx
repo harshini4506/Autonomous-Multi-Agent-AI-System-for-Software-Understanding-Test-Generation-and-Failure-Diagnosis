@@ -3,8 +3,7 @@ import { Repository, TestExecution, TestResult } from "../types/api";
 import { api } from "../services/api";
 import { StatusBadge } from "../components/StatusBadge";
 import {
-  PlayCircle, CheckCircle2, XCircle, AlertTriangle,
-  Clock, Terminal, Activity, RefreshCw, BarChart2
+  PlayCircle, AlertTriangle, Terminal, RefreshCw, Stethoscope
 } from "lucide-react";
 
 interface ExecutionPageProps {
@@ -19,26 +18,29 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (repository) {
-      loadExecutions();
-    }
-  }, [repository]);
-
-  const loadExecutions = async () => {
-    if (!repository) return;
-    try {
-      const list = await api.getExecutions(repository.id);
-      setExecutions(list);
-      if (list.length > 0 && !selectedExec) {
-        setSelectedExec(list[0]);
-        if (list[0].results?.length > 0) {
-          setSelectedResult(list[0].results[0]);
-        }
+    const repositoryId = repository?.id;
+    if (!repositoryId) return;
+    let cancelled = false;
+    const loadExecutions = async () => {
+      try {
+        const list = await api.getExecutions(repositoryId);
+        if (cancelled) return;
+        const nextExecution = list[0] ?? null;
+        setExecutions(list);
+        setSelectedExec(nextExecution);
+        setSelectedResult(nextExecution?.results?.[0] ?? null);
+      } catch {
+        if (cancelled) return;
+        setExecutions([]);
+        setSelectedExec(null);
+        setSelectedResult(null);
       }
-    } catch {
-      setExecutions([]);
-    }
-  };
+    };
+    void loadExecutions();
+    return () => {
+      cancelled = true;
+    };
+  }, [repository?.id]);
 
   const handleStartExecution = async () => {
     if (!repository) return;
@@ -62,6 +64,22 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
       </div>
     );
   }
+
+  const categoryLabel = (category: string) =>
+    category === "functional" ? "positive" :
+    category === "api" ? "positive / API" : category;
+  const resultsByCategory = (selectedExec?.results ?? []).reduce<
+    Record<string, { passed: number; failed: number; errored: number; total: number }>
+  >((groups, result) => {
+    const category = result.test_case?.category ?? "unclassified";
+    const group = groups[category] ?? { passed: 0, failed: 0, errored: 0, total: 0 };
+    group.total += 1;
+    if (result.status === "PASSED") group.passed += 1;
+    if (result.status === "FAILED") group.failed += 1;
+    if (result.status === "ERROR") group.errored += 1;
+    groups[category] = group;
+    return groups;
+  }, {});
 
   return (
     <div className="space-y-6">
@@ -88,6 +106,15 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
             {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <PlayCircle className="w-3.5 h-3.5" />}
             <span>{loading ? "Executing Test Suite..." : "Execute Test Suite"}</span>
           </button>
+          {selectedExec && selectedExec.failed_tests + selectedExec.errored_tests > 0 && (
+            <button
+              onClick={onNavigateToDiag}
+              className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-900/50"
+            >
+              <Stethoscope className="h-3.5 w-3.5" />
+              Diagnose failures
+            </button>
+          )}
         </div>
       </div>
 
@@ -131,6 +158,37 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
             </div>
           </div>
 
+          <section className="rounded-xl border border-border bg-surface p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                Results by test type
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Pass / Total includes all executed categories, not just positive tests.
+              </p>
+            </div>
+            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {Object.entries(resultsByCategory).map(([category, counts]) => (
+                <div key={category} className="rounded-lg border border-border bg-[#05080f] p-3">
+                  <div className="text-[10px] font-mono uppercase text-cyan-300">
+                    {categoryLabel(category)}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-200">
+                    {counts.passed} passed / {counts.total} total
+                  </div>
+                  {(counts.failed > 0 || counts.errored > 0) && (
+                    <div className="mt-1 text-[11px] text-rose-300">
+                      {counts.failed} failed • {counts.errored} errors
+                    </div>
+                  )}
+                </div>
+              ))}
+              {Object.keys(resultsByCategory).length === 0 && (
+                <p className="text-xs text-slate-500">No categorized test results are available.</p>
+              )}
+            </div>
+          </section>
+
           {/* Test Outcomes and Console Logs */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Outcomes Drawer */}
@@ -143,7 +201,6 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
               <div className="mt-3 overflow-y-auto space-y-2 flex-1 pr-1">
                 {selectedExec.results?.map((res) => {
                   const isSelected = selectedResult?.id === res.id;
-                  const isPass = res.status === "PASSED";
                   return (
                     <div
                       key={res.id}
@@ -166,6 +223,16 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
                           <span className="text-rose-400 truncate max-w-[120px]">{res.error_message}</span>
                         )}
                       </div>
+                      {res.test_case?.category && (
+                        <span className="mt-1 inline-block text-[10px] uppercase font-mono text-cyan-300">
+                          {categoryLabel(res.test_case.category)}
+                        </span>
+                      )}
+                      <p className="mt-2 text-[11px] text-slate-400 line-clamp-2">
+                        {res.test_case?.expected_outcome ||
+                          res.test_case?.target_functionality ||
+                          `Repository test: ${res.test_name}`}
+                      </p>
                     </div>
                   );
                 })}
@@ -198,6 +265,31 @@ export const ExecutionPage: React.FC<ExecutionPageProps> = ({ repository, onNavi
                     </pre>
                   </div>
                 ) : null}
+
+                {selectedResult && (
+                  <div className="mb-3 rounded-lg border border-border bg-surface-raised p-3 text-xs">
+                    <div className="font-semibold text-slate-200">Test description</div>
+                    <p className="mt-1 text-slate-300">
+                      {selectedResult.test_case?.target_functionality ||
+                        `Repository test: ${selectedResult.test_name}`}
+                    </p>
+                    {selectedResult.test_case?.expected_outcome && (
+                      <p className="mt-1 text-slate-400">
+                        Expected: {selectedResult.test_case.expected_outcome}
+                      </p>
+                    )}
+                    {selectedResult.test_case?.preconditions && (
+                      <p className="mt-1 text-slate-400">
+                        Preconditions: {selectedResult.test_case.preconditions}
+                      </p>
+                    )}
+                    {selectedResult.test_case?.target_file && (
+                      <p className="mt-1 font-mono text-[11px] text-slate-500">
+                        Source: {selectedResult.test_case.target_file}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 <div className="rounded-lg bg-[#05080f] border border-border p-3 max-h-[420px] overflow-auto font-mono text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">
                   {selectedExec.raw_logs || "No standard output captured."}

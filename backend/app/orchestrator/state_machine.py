@@ -88,9 +88,20 @@ class WorkflowOrchestrator:
 
             # 4. Isolated Execution
             await update_stage(WorkflowState.EXECUTING, "Executing test suite with coverage tracing")
-            execution = await self.agent_execution.run(session, repository)
+            execution = await self.agent_execution.run(
+                session,
+                repository,
+                selected_test_cases=test_cases,
+            )
             results["stages_completed"].append("EXECUTION")
             results["initial_execution_id"] = execution.id
+            results["test_summary"] = {
+                "total": execution.total_tests,
+                "passed": execution.passed_tests,
+                "failed": execution.failed_tests,
+                "skipped": execution.skipped_tests,
+                "errored": execution.errored_tests,
+            }
 
             # 5. Diagnosis & Repair (if any test failed)
             if execution.failed_tests > 0 or execution.errored_tests > 0:
@@ -107,14 +118,28 @@ class WorkflowOrchestrator:
                     }
                 ]
                 if not repairable_diagnoses:
+                    diagnosis_details = []
+                    for diagnosis in diagnoses:
+                        root_cause = " ".join(
+                            str(getattr(diagnosis, "root_cause", "")).split()
+                        )
+                        if root_cause and root_cause not in diagnosis_details:
+                            diagnosis_details.append(root_cause[:300])
+
                     await update_stage(
                         WorkflowState.NEEDS_HUMAN_REVIEW,
                         "Failure evidence does not justify an automatic source-code repair",
                     )
                     results["status"] = "NEEDS_HUMAN_REVIEW"
                     results["repair_blocked_reason"] = (
-                        "Failures were environmental, flaky, or lacked sufficient evidence."
+                        "No automatic source-code repair was made because failures "
+                        "were environmental, flaky, or lacked sufficient evidence."
                     )
+                    if diagnosis_details:
+                        results["repair_blocked_reason"] += (
+                            " Diagnosis details: "
+                            + "; ".join(diagnosis_details[:3])
+                        )
                     return results
 
                 if repairable_diagnoses:

@@ -123,6 +123,25 @@ export const PlanningPage: React.FC<PlanningPageProps> = ({ repository, onNaviga
             <p className="text-xs text-slate-300 leading-relaxed">{plan.strategy_summary}</p>
           </div>
 
+          <div className="flex flex-col gap-3 rounded-lg border border-cyan-500/20 bg-cyan-950/20 p-3 text-xs text-slate-300 sm:flex-row sm:items-center sm:justify-between">
+            <p>
+              Approving saves the plan review state only; it does not generate or run tests.
+              Test Generation is a separate step. A scenario without a verifiable
+              source-backed expectation is not fabricated into a test; the repository's
+              existing tests are still run automatically.
+            </p>
+            {onNavigateToGen && (
+              <button
+                type="button"
+                onClick={onNavigateToGen}
+                className="flex shrink-0 items-center gap-1.5 font-semibold text-cyan-300 hover:text-cyan-200"
+              >
+                Open Test Generation
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
           {/* Filter Pills */}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -180,6 +199,22 @@ export const PlanningPage: React.FC<PlanningPageProps> = ({ repository, onNaviga
                     </div>
                     <div className="text-emerald-400/90">
                       <span className="text-slate-500">Expectation:</span> {scen.expected_outcome}
+                    </div>
+                    <div className="border-t border-border pt-1.5 text-slate-400">
+                      <span className="text-slate-500">Verifiable checks:</span>
+                      {scen.checks?.length ? (
+                        <ul className="mt-1 space-y-1">
+                          {scen.checks.map((check, index) => (
+                            <li key={`${scen.id}-check-${index}`}>
+                              {check.call || "Call unspecified"} {"->"} {check.expect || "Expectation unspecified"}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="ml-1 text-amber-300">
+                          No verifiable assertion is available; existing repository tests still run automatically.
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

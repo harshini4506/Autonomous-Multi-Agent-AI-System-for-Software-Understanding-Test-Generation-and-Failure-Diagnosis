@@ -46,11 +46,29 @@ async def list_generated_tests(repo_id: str, db: AsyncSession = Depends(get_db))
     res = await db.execute(stmt)
     unique_cases = []
     seen_paths = set()
+    seen_source_tests = set()
     for case in res.scalars().all():
         path = case.file_path or case.id
-        if path in seen_paths:
+        is_generated_case = path.replace("\\", "/").startswith(
+            "tests/generated/"
+        )
+        if is_generated_case and path in seen_paths:
             continue
-        seen_paths.add(path)
+        if is_generated_case:
+            seen_paths.add(path)
+        else:
+            classname = next(
+                (
+                    reference.get("test_classname")
+                    for reference in case.source_references or []
+                    if reference.get("origin") == "repository_test"
+                ),
+                "",
+            )
+            source_key = (path, classname, case.name)
+            if source_key in seen_source_tests:
+                continue
+            seen_source_tests.add(source_key)
         unique_cases.append(case)
     return unique_cases
 

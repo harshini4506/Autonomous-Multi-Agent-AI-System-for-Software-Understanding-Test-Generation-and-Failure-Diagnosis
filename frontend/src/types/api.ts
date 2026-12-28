@@ -84,6 +84,7 @@ export interface Scenario {
   description: string;
   preconditions: string;
   expected_outcome: string;
+  checks?: Array<{ call?: string; expect?: string; source?: string }>;
   source_references?: Array<Record<string, any>>;
 }
 
@@ -127,6 +128,17 @@ export interface TestResult {
   stdout: string;
   stderr: string;
   error_message: string;
+  test_case?: TestCaseSummary;
+}
+
+export interface TestCaseSummary {
+  id: string;
+  name: string;
+  category: string;
+  target_functionality: string;
+  target_file: string;
+  preconditions: string;
+  expected_outcome: string;
 }
 
 export interface TestExecution {
@@ -147,6 +159,24 @@ export interface TestExecution {
   exit_code: number;
   created_at: string;
   results: TestResult[];
+}
+
+export interface PipelineResult {
+  repository_id: string;
+  status: string;
+  error?: string;
+  stages_completed: string[];
+  initial_execution_id?: string;
+  repair_proposal_id?: string;
+  repair_blocked_reason?: string;
+  verification_status?: string;
+  test_summary?: {
+    total: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+    errored: number;
+  };
 }
 
 export interface FailureDiagnosis {

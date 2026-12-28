@@ -1,8 +1,11 @@
 import ast
 import difflib
+import os
+import re
 import uuid
 import json
 from pathlib import Path
+from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.agents.base import BaseAgent
@@ -25,11 +28,6 @@ class RepairAgent(BaseAgent):
         workspace_dir = Path(workspace_path).resolve()
         repair_cat = "code_fix" if diagnosis.suggested_repair_target == "application_code" else "test_repair"
 
-        # Determine target file
-        target_file_rel = ""
-        original_content = ""
-
-        # Fetch test result
         stmt = select(TestResult).where(TestResult.id == diagnosis.test_result_id)
         res = await session.execute(stmt)
         test_result = res.scalars().first()
@@ -40,24 +38,13 @@ class RepairAgent(BaseAgent):
             tc_res = await session.execute(tc_stmt)
             test_case = tc_res.scalars().first()
 
-        if repair_cat == "code_fix" and test_case and test_case.target_file:
-            target_file_rel = test_case.target_file
-        elif test_case and test_case.file_path:
-            target_file_rel = test_case.file_path
-        else:
-            target_file_rel = "app/services/discount_service.py"
-
-        target_file_abs = workspace_dir / target_file_rel
-
-        if target_file_abs.exists():
-            original_content = target_file_abs.read_text(encoding="utf-8", errors="replace")
-        else:
-            # Fallback search in workspace
-            matches = list(workspace_dir.glob(f"**/{Path(target_file_rel).name}"))
-            if matches:
-                target_file_abs = matches[0]
-                original_content = target_file_abs.read_text(encoding="utf-8", errors="replace")
-                target_file_rel = target_file_abs.relative_to(workspace_dir).as_posix()
+        target_file_rel = self._resolve_target_file(
+            workspace_dir, diagnosis, test_result, test_case, repair_cat
+        )
+        target_file_abs = (workspace_dir / target_file_rel).resolve()
+        original_content = target_file_abs.read_text(
+            encoding="utf-8", errors="replace"
+        )
 
         # Generate patch via LLM or deterministic rule-based repair
         proposed_content, rationale = await self._generate_patch(
@@ -119,6 +106,63 @@ class RepairAgent(BaseAgent):
         )
 
         return proposal
+
+    @staticmethod
+    def _resolve_target_file(
+        workspace_dir: Path,
+        diagnosis: FailureDiagnosis,
+        test_result: Optional[TestResult],
+        test_case: Optional[TestCase],
+        repair_cat: str,
+    ) -> str:
+        candidates = []
+        if test_case:
+            candidates.append(
+                test_case.target_file if repair_cat == "code_fix" else test_case.file_path
+            )
+
+        evidence = diagnosis.supporting_evidence
+        if isinstance(evidence, dict):
+            for key in ("target_file", "file_path", "source_file"):
+                value = evidence.get(key)
+                if isinstance(value, str):
+                    candidates.append(value)
+
+        for raw_path in re.findall(
+            r"""File ["']([^"']+\.py)["']""",
+            test_result.stack_trace if test_result else "",
+        ):
+            candidate_path = Path(raw_path)
+            if not candidate_path.is_absolute():
+                candidate_path = workspace_dir / candidate_path
+            try:
+                resolved_path = candidate_path.resolve()
+                if not SecuritySandbox.is_safe_subpath(workspace_dir, resolved_path):
+                    continue
+                relative_path = resolved_path.relative_to(workspace_dir).as_posix()
+            except (OSError, ValueError):
+                continue
+
+            parts = {part.lower() for part in Path(relative_path).parts}
+            is_test_file = "tests" in parts or Path(relative_path).name.lower().startswith("test_")
+            if (repair_cat == "test_repair") == is_test_file:
+                candidates.append(relative_path)
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+            candidate_path = (workspace_dir / candidate).resolve()
+            if (
+                SecuritySandbox.is_safe_subpath(workspace_dir, candidate_path)
+                and candidate_path.is_file()
+                and candidate_path.suffix == ".py"
+            ):
+                return candidate_path.relative_to(workspace_dir).as_posix()
+
+        raise ValueError(
+            "Could not identify a safe Python repair target from the failing test "
+            "and its evidence. No patch was generated."
+        )
 
     async def _generate_patch(
         self,
@@ -234,3 +278,48 @@ class RepairAgent(BaseAgent):
         target_file.write_text(proposal.proposed_code, encoding="utf-8")
         proposal.status = "APPLIED"
         return True
+
+    @staticmethod
+    def promote_verified_patch(
+        repository_path: str,
+        workspace_path: str,
+        proposal: RepairProposal,
+    ) -> str:
+        repository_root = Path(repository_path).resolve()
+        workspace_root = Path(workspace_path).resolve()
+        repository_target = (repository_root / proposal.target_file).resolve()
+        workspace_target = (workspace_root / proposal.target_file).resolve()
+        if not SecuritySandbox.is_safe_subpath(repository_root, repository_target):
+            raise ValueError("Target patch file escapes the imported repository")
+        if not SecuritySandbox.is_safe_subpath(workspace_root, workspace_target):
+            raise ValueError("Target patch file escapes the verified workspace")
+        if not proposal.safety_checks_passed or not RepairAgent._ast_patch_is_safe(
+            proposal.original_code, proposal.proposed_code, proposal.repair_category
+        ):
+            raise ValueError("Patch failed apply-time AST safety checks")
+        if not repository_target.is_file() or not workspace_target.is_file():
+            raise ValueError("Verified patch target is missing from the repository or workspace")
+        if workspace_target.read_text(encoding="utf-8", errors="replace") != proposal.proposed_code:
+            raise ValueError("Verified workspace no longer contains the proposed patch")
+
+        current_code = repository_target.read_text(
+            encoding="utf-8", errors="replace"
+        )
+        if current_code == proposal.proposed_code:
+            return repository_target.relative_to(repository_root).as_posix()
+        if current_code != proposal.original_code:
+            raise ValueError(
+                "Repository target changed after the proposal was created; "
+                "the approved patch was not promoted."
+            )
+
+        temporary_target = repository_target.with_name(
+            f".{repository_target.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            temporary_target.write_text(proposal.proposed_code, encoding="utf-8")
+            os.replace(temporary_target, repository_target)
+        finally:
+            if temporary_target.exists():
+                temporary_target.unlink()
+        return repository_target.relative_to(repository_root).as_posix()

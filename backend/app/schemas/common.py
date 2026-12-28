@@ -146,6 +146,17 @@ class TestCaseResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+class TestCaseSummaryResponse(BaseModel):
+    id: str
+    name: str
+    category: str
+    target_functionality: str
+    target_file: str
+    preconditions: str
+    expected_outcome: str
+
+    model_config = ConfigDict(from_attributes=True)
+
 class TestCaseApproval(BaseModel):
     is_approved: bool
 
@@ -168,6 +179,7 @@ class TestResultResponse(BaseModel):
     stdout: str
     stderr: str
     error_message: str
+    test_case: Optional[TestCaseSummaryResponse] = None
 
     model_config = ConfigDict(from_attributes=True)
 

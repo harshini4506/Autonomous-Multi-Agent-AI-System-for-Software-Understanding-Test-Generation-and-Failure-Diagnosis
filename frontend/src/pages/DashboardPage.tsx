@@ -1,387 +1,225 @@
-import React, { useEffect, useState } from "react";
-import {
-  Repository,
-  RepositoryAnalysis,
-  TestExecution,
-  TestCase,
-} from "../types/api";
-import { api } from "../services/api";
+import React from "react";
+import { ArrowRight, ClipboardCheck, Code2, FlaskConical, FolderGit2, PlayCircle, ShieldCheck, Stethoscope, Wrench } from "lucide-react";
+import type { TabKey } from "../components/Sidebar";
 import { StatusBadge } from "../components/StatusBadge";
-import {
-  Activity,
-  AlertTriangle,
-  Code2,
-  FlaskConical,
-  FolderGit2,
-  PlayCircle,
-  Server,
-  TrendingUp,
-} from "lucide-react";
+import type { Repository } from "../types/api";
 
 interface DashboardPageProps {
-  repositories: Repository[];
   selectedRepo: Repository | null;
-  executions: TestExecution[];
-  tests: TestCase[];
-  onNavigate: (tab: any) => void;
+  onNavigate: (tab: TabKey) => void;
   onRunPipeline: () => void;
 }
 
-interface MetricCardProps {
-  label: string;
-  value: string | number;
-  detail: string;
-  icon: React.ReactNode;
-  accent: string;
-}
+const workflow = [
+  {
+    name: "Understand",
+    description: "Maps code and dependencies",
+    icon: <Code2 className="h-4 w-4" />,
+  },
+  {
+    name: "Plan",
+    description: "Finds behaviors to test",
+    icon: <ClipboardCheck className="h-4 w-4" />,
+  },
+  {
+    name: "Generate",
+    description: "Creates grounded tests",
+    icon: <FlaskConical className="h-4 w-4" />,
+  },
+  {
+    name: "Execute",
+    description: "Runs tests in isolation",
+    icon: <PlayCircle className="h-4 w-4" />,
+  },
+  {
+    name: "Diagnose",
+    description: "Explains test failures",
+    icon: <Stethoscope className="h-4 w-4" />,
+  },
+  {
+    name: "Repair",
+    description: "Proposes a safe patch",
+    icon: <Wrench className="h-4 w-4" />,
+  },
+  {
+    name: "Verify",
+    description: "Checks for regressions",
+    icon: <ShieldCheck className="h-4 w-4" />,
+  },
+];
 
-const MetricCard: React.FC<MetricCardProps> = ({
-  label,
-  value,
-  detail,
-  icon,
-  accent,
-}) => (
-  <div className="rounded-xl border border-border bg-surface p-4">
-    <div className="flex items-center justify-between text-slate-400 mb-2">
-      <span className="text-xs font-medium">{label}</span>
-      {icon}
-    </div>
-    <div className={`text-2xl font-bold font-mono ${accent}`}>{value}</div>
-    <p className="text-[11px] text-slate-500 mt-1">{detail}</p>
-  </div>
-);
+const capabilities = [
+  {
+    title: "Understand code",
+    description:
+      "Maps repository structure and builds source-grounded context for the agents.",
+    icon: <Code2 className="h-4 w-4" />,
+  },
+  {
+    title: "Generate reliable tests",
+    description:
+      "Plans behavioral checks and validates generated tests in an isolated workspace.",
+    icon: <FlaskConical className="h-4 w-4" />,
+  },
+  {
+    title: "Repair with safeguards",
+    description:
+      "Diagnoses failures, proposes focused changes, and verifies repairs for regressions.",
+    icon: <ShieldCheck className="h-4 w-4" />,
+  },
+];
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
-  repositories,
   selectedRepo,
-  executions,
-  tests,
   onNavigate,
   onRunPipeline,
 }) => {
-  const [analysis, setAnalysis] = useState<RepositoryAnalysis | null>(null);
-  const [analysisError, setAnalysisError] = useState("");
-  const repoId = selectedRepo?.id;
-  const latestExec = executions[0];
-  const validTests = tests.filter((test) => test.syntax_valid).length;
-  const failedResults =
-    latestExec?.results.filter((result) =>
-      ["FAILED", "ERROR"].includes(result.status),
-    ) ?? [];
-  const testCategories = tests.reduce<Record<string, number>>((counts, test) => {
-    counts[test.category] = (counts[test.category] ?? 0) + 1;
-    return counts;
-  }, {});
-
-  useEffect(() => {
-    let active = true;
-    setAnalysis(null);
-    setAnalysisError("");
-
-    if (!repoId) return () => {
-      active = false;
-    };
-
-    api
-      .getAnalysis(repoId)
-      .then((result) => {
-        if (active) setAnalysis(result);
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          setAnalysisError(
-            error instanceof Error ? error.message : "Unable to load project analysis.",
-          );
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [repoId]);
-
-  const passRate =
-    latestExec && latestExec.total_tests > 0
-      ? `${Math.round((latestExec.passed_tests / latestExec.total_tests) * 100)}%`
-      : "—";
-
   return (
     <div className="space-y-6">
-      <section className="rounded-2xl border border-border bg-gradient-to-r from-surface to-[#0e1726] p-6 shadow-xl">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 mb-2">
-              <span className="text-xs font-mono uppercase tracking-wider text-primary-400">
-                Application Overview
-              </span>
-              {selectedRepo && <StatusBadge status={selectedRepo.status} size="sm" />}
+      <section className="grid gap-5 rounded-2xl border border-border bg-gradient-to-br from-surface to-[#101b2c] p-6 shadow-xl lg:grid-cols-[1.4fr_0.9fr] lg:items-center">
+        <div className="min-w-0">
+          <p className="mb-2 text-xs font-semibold uppercase tracking-[0.16em] text-primary-300">
+            AUTONOMA · Project workspace
+          </p>
+          <h2 className="max-w-2xl text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            Understand, test, and improve software with AI.
+          </h2>
+          <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-300">
+            AUTONOMA is an autonomous multi-agent software quality platform. It
+            studies a codebase, creates evidence-based tests, diagnoses failures,
+            and proposes carefully verified repairs.
+          </p>
+          <div className="mt-5 flex flex-wrap gap-2">
+            <button
+              onClick={onRunPipeline}
+              disabled={!selectedRepo}
+              className="inline-flex items-center gap-2 rounded-lg bg-primary-500 px-4 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-primary-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <PlayCircle className="h-4 w-4" />
+              Run project pipeline
+            </button>
+            <button
+              onClick={() => onNavigate("repos")}
+              className="inline-flex items-center gap-2 rounded-lg border border-border px-4 py-2.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-surface-raised"
+            >
+              Manage projects
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="min-w-0 rounded-xl border border-border bg-background/60 p-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-400">
+              <FolderGit2 className="h-4 w-4 text-primary-300" />
+              Current repository
             </div>
-            <h2 className="text-2xl font-bold text-white tracking-tight">
-              {selectedRepo?.name ?? "Select a project"}
-            </h2>
-            <p className="text-sm text-slate-400 mt-2 max-w-2xl">
-              {selectedRepo
-                ? selectedRepo.description || "Project inventory and latest test health."
-                : "Choose a repository to see its source inventory, analysis, and test results."}
-            </p>
-            {selectedRepo && (
-              <div className="flex flex-wrap gap-2 mt-3 text-[11px]">
-                <span className="rounded border border-border bg-surface-raised px-2 py-1 text-slate-300">
+            {selectedRepo && <StatusBadge status={selectedRepo.status} size="sm" />}
+          </div>
+          {selectedRepo ? (
+            <>
+              <h3 className="mt-4 truncate text-lg font-semibold text-white">
+                {selectedRepo.name}
+              </h3>
+              <p className="mt-1 line-clamp-2 min-h-10 break-all text-xs leading-5 text-slate-400">
+                {selectedRepo.description || "No repository description provided."}
+              </p>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <span className="rounded-md border border-border bg-surface-raised px-2.5 py-1 text-[11px] text-slate-300">
                   {selectedRepo.primary_language || "Language not detected"}
                 </span>
-                {(selectedRepo.detected_frameworks ?? []).map((framework) => (
+                {(selectedRepo.detected_frameworks ?? []).slice(0, 3).map((framework) => (
                   <span
                     key={framework}
-                    className="rounded border border-border bg-surface-raised px-2 py-1 text-slate-300"
+                    className="rounded-md border border-border bg-surface-raised px-2.5 py-1 text-[11px] text-slate-300"
                   >
                     {framework}
                   </span>
                 ))}
-                <span className="rounded border border-border bg-surface-raised px-2 py-1 text-slate-400">
-                  {repositories.length} {repositories.length === 1 ? "project" : "projects"} in workspace
-                </span>
               </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={() => onNavigate("explorer")}
-              disabled={!selectedRepo}
-              className="px-3.5 py-2 rounded-lg border border-border hover:bg-surface-raised text-xs font-medium text-slate-300 transition-colors disabled:opacity-50"
-            >
-              Browse Project
-            </button>
-            <button
-              onClick={onRunPipeline}
-              disabled={!selectedRepo}
-              className="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-400 text-slate-950 text-xs font-semibold shadow-lg shadow-cyan-950 transition-all flex items-center gap-2 disabled:opacity-50"
-            >
-              <PlayCircle className="w-3.5 h-3.5" />
-              <span>Analyze & Test</span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-        <MetricCard
-          label="Source Files"
-          value={selectedRepo?.total_files ?? "—"}
-          detail={
-            selectedRepo
-              ? `${selectedRepo.total_lines_of_code.toLocaleString()} lines analyzed`
-              : "Select a project"
-          }
-          icon={<FolderGit2 className="w-4 h-4 text-blue-400" />}
-          accent="text-white"
-        />
-        <MetricCard
-          label="Detected APIs"
-          value={analysis?.detected_apis.length ?? "—"}
-          detail="Routes found in the selected project"
-          icon={<Server className="w-4 h-4 text-violet-400" />}
-          accent="text-violet-300"
-        />
-        <MetricCard
-          label="Generated Test Cases"
-          value={tests.length}
-          detail={`${validTests} syntax-valid · ${tests.length - validTests} invalid`}
-          icon={<FlaskConical className="w-4 h-4 text-primary-400" />}
-          accent="text-white"
-        />
-        <MetricCard
-          label="Latest Run Pass Rate"
-          value={passRate}
-          detail={
-            latestExec
-              ? `${latestExec.passed_tests} passed · ${latestExec.failed_tests} failed · ${latestExec.errored_tests} errors`
-              : "No test execution recorded"
-          }
-          icon={<Activity className="w-4 h-4 text-emerald-400" />}
-          accent="text-emerald-300"
-        />
-        <MetricCard
-          label="Latest Line Coverage"
-          value={latestExec ? `${latestExec.line_coverage_pct}%` : "—"}
-          detail={
-            latestExec
-              ? `Measured in the latest run · ${latestExec.duration_seconds}s`
-              : "Run tests to measure coverage"
-          }
-          icon={<TrendingUp className="w-4 h-4 text-cyan-400" />}
-          accent="text-cyan-300"
-        />
-      </section>
-
-      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        <div className="rounded-xl border border-border bg-surface p-5">
-          <div className="flex items-center gap-2 mb-4">
-            <Code2 className="w-4 h-4 text-primary-400" />
-            <div>
-              <h3 className="text-sm font-semibold text-slate-200">What We Found</h3>
-              <p className="text-xs text-slate-500">Analysis results for this application</p>
-            </div>
-          </div>
-
-          {!analysis && (
-            <p className="text-sm text-slate-400">
-              {analysisError
-                ? `Project analysis is not available: ${analysisError}`
-                : "Loading project analysis…"}
-            </p>
-          )}
-          {analysis && (
-            <div className="space-y-4">
-              <p className="text-sm text-slate-300">
-                {analysis.architecture_summary || analysis.overview}
+            </>
+          ) : (
+            <div className="mt-4">
+              <h3 className="text-base font-semibold text-white">No repository selected</h3>
+              <p className="mt-1 text-xs leading-5 text-slate-400">
+                Add or select a repository to explore its code and start the pipeline.
               </p>
-              <div>
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                  Key functionality ({analysis.detected_functionalities.length})
-                </h4>
-                {analysis.detected_functionalities.length ? (
-                  <ul className="space-y-2">
-                    {analysis.detected_functionalities.slice(0, 5).map((item, index) => (
-                      <li key={`${item.target_file}-${item.name}-${index}`} className="text-xs">
-                        <span className="text-slate-200">{item.name}</span>
-                        <span className="text-slate-500"> — {item.description}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-xs text-slate-500">No functionality was identified yet.</p>
-                )}
-              </div>
-              <div>
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                  API routes ({analysis.detected_apis.length})
-                </h4>
-                {analysis.detected_apis.length ? (
-                  <ul className="space-y-1">
-                    {analysis.detected_apis.slice(0, 5).map((route, index) => (
-                      <li key={`${route.method}-${route.path}-${index}`} className="text-xs font-mono text-cyan-300">
-                        {route.method} {route.path}
-                        <span className="text-slate-500"> · {route.handler}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-xs text-slate-500">No API routes detected.</p>
-                )}
-              </div>
-              {analysis.uncertainty_warnings.length > 0 && (
-                <div className="rounded-lg border border-amber-500/20 bg-amber-950/20 p-3">
-                  <h4 className="flex items-center gap-2 text-xs font-semibold text-amber-300 mb-2">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    Analysis warnings ({analysis.uncertainty_warnings.length})
-                  </h4>
-                  <ul className="space-y-1">
-                    {analysis.uncertainty_warnings.slice(0, 3).map((warning, index) => (
-                      <li key={`${index}-${warning}`} className="text-xs text-amber-100/70">
-                        {warning}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="rounded-xl border border-border bg-surface p-5">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-200">Latest Test Run</h3>
-              <p className="text-xs text-slate-500">Actual results from the most recent execution</p>
-            </div>
-            {latestExec && <StatusBadge status={latestExec.status} size="sm" />}
-          </div>
-
-          {!latestExec ? (
-            <div className="rounded-lg border border-dashed border-border p-6 text-center">
-              <p className="text-sm text-slate-400">No test run is available for this project.</p>
               <button
-                onClick={() => onNavigate("execution")}
-                className="mt-3 text-xs text-primary-300 hover:text-primary-200"
+                onClick={() => onNavigate("repos")}
+                className="mt-3 text-xs font-medium text-primary-300 hover:text-primary-200"
               >
-                Open test execution
+                Open repositories
+                <ArrowRight className="ml-1 inline h-3.5 w-3.5" />
               </button>
             </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {[
-                  ["Passed", latestExec.passed_tests, "text-emerald-300"],
-                  ["Failed", latestExec.failed_tests, "text-rose-300"],
-                  ["Errors", latestExec.errored_tests, "text-amber-300"],
-                  ["Skipped", latestExec.skipped_tests, "text-slate-300"],
-                ].map(([label, count, color]) => (
-                  <div key={label} className="rounded-lg bg-surface-raised p-3">
-                    <p className="text-[11px] text-slate-500">{label}</p>
-                    <p className={`mt-1 text-lg font-mono font-bold ${color}`}>{count}</p>
-                  </div>
-                ))}
-              </div>
-
-              {failedResults.length ? (
-                <div>
-                  <h4 className="text-xs font-semibold text-rose-300 mb-2">
-                    Failed or errored cases ({failedResults.length})
-                  </h4>
-                  <ul className="space-y-2 max-h-52 overflow-y-auto">
-                    {failedResults.slice(0, 8).map((result) => (
-                      <li key={result.id} className="rounded-lg border border-rose-500/20 bg-rose-950/10 p-3">
-                        <p className="text-xs font-mono text-slate-200">{result.test_name}</p>
-                        <p className="text-[11px] text-rose-300 mt-1">
-                          {result.error_message || result.status}
-                        </p>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : (
-                <p className="text-xs text-emerald-300">
-                  No failed or errored test cases in this run.
-                </p>
-              )}
-            </div>
           )}
         </div>
+      </section>
+
+      <section className="grid gap-3 md:grid-cols-3">
+        {capabilities.map((capability) => (
+          <article
+            key={capability.title}
+            className="rounded-xl border border-border bg-surface p-4"
+          >
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary-500/10 text-primary-300">
+              {capability.icon}
+            </div>
+            <h3 className="mt-3 text-sm font-semibold text-slate-100">
+              {capability.title}
+            </h3>
+            <p className="mt-1 text-xs leading-5 text-slate-400">
+              {capability.description}
+            </p>
+          </article>
+        ))}
       </section>
 
       <section className="rounded-xl border border-border bg-surface p-5">
-        <div className="flex items-center justify-between mb-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-200">Generated Test Coverage</h3>
-            <p className="text-xs text-slate-500">Cases grouped by their actual planned category</p>
-          </div>
-          <button
-            onClick={() => onNavigate("generation")}
-            disabled={!tests.length}
-            className="text-xs text-primary-300 hover:text-primary-200 disabled:opacity-50"
-          >
-            View test cases
-          </button>
-        </div>
-        {tests.length ? (
-          <div className="flex flex-wrap gap-2">
-            {Object.entries(testCategories).map(([category, count]) => (
-              <span
-                key={category}
-                className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-slate-300"
-              >
-                <span className="capitalize">{category}</span>
-                <span className="ml-2 font-mono text-white">{count}</span>
-              </span>
-            ))}
-          </div>
-        ) : (
-          <p className="text-sm text-slate-400">
-            No test cases have been generated for the latest plan yet.
+        <div className="mb-5">
+          <p className="text-xs font-semibold uppercase tracking-wider text-primary-300">
+            How it works
           </p>
-        )}
+          <h3 className="mt-1 text-base font-semibold text-white">
+            Seven agents, one connected workflow
+          </h3>
+          <p className="mt-1 text-xs leading-5 text-slate-400">
+            Each stage passes evidence to the next. Repairs are reviewed and verified before they are considered complete.
+          </p>
+        </div>
+        <ol className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7">
+          {workflow.map((step, index) => (
+            <li
+              key={step.name}
+              className="flex items-start gap-3 rounded-lg border border-border/80 bg-surface-raised/60 p-3"
+            >
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary-500/10 text-primary-300">
+                {step.icon}
+              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-200">
+                  <span className="mr-1.5 font-mono text-[10px] text-slate-500">
+                    0{index + 1}
+                  </span>
+                  {step.name}
+                </p>
+                <p className="mt-1 text-[11px] leading-4 text-slate-400">
+                  {step.description}
+                </p>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-4">
+          {["LLM-powered", "RAG-grounded", "AST code analysis", "Isolated test execution"].map((capability) => (
+            <span
+              key={capability}
+              className="rounded-full border border-border bg-background/60 px-3 py-1 text-[10px] font-medium text-slate-400"
+            >
+              {capability}
+            </span>
+          ))}
+        </div>
       </section>
     </div>
   );

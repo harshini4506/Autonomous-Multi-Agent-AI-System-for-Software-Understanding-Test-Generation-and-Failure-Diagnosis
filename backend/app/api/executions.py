@@ -36,7 +36,9 @@ async def trigger_test_execution(
     await db.commit()
 
     # Reload with results
-    stmt = select(TestExecution).where(TestExecution.id == execution.id).options(selectinload(TestExecution.results))
+    stmt = select(TestExecution).where(TestExecution.id == execution.id).options(
+        selectinload(TestExecution.results).selectinload(TestResult.test_case)
+    )
     res = await db.execute(stmt)
     full_exec = res.scalars().first()
     return full_exec
@@ -44,7 +46,7 @@ async def trigger_test_execution(
 @router.get("/executions", response_model=List[TestExecutionResponse])
 async def list_executions(repo_id: str, db: AsyncSession = Depends(get_db)):
     stmt = select(TestExecution).where(TestExecution.repository_id == repo_id).options(
-        selectinload(TestExecution.results)
+        selectinload(TestExecution.results).selectinload(TestResult.test_case)
     ).order_by(TestExecution.created_at.desc())
     res = await db.execute(stmt)
     return list(res.scalars().all())
@@ -54,7 +56,9 @@ async def get_execution_detail(repo_id: str, exec_id: str, db: AsyncSession = De
     stmt = select(TestExecution).where(
         TestExecution.id == exec_id,
         TestExecution.repository_id == repo_id
-    ).options(selectinload(TestExecution.results))
+    ).options(
+        selectinload(TestExecution.results).selectinload(TestResult.test_case)
+    )
     res = await db.execute(stmt)
     execution = res.scalars().first()
     if not execution:

@@ -1,14 +1,28 @@
 import {
   Repository, RepositoryFile, RepositoryAnalysis, KnowledgeGraphData,
   KnowledgeChunk, TestPlan, TestCase, TestExecution, FailureDiagnosis,
-  RepairProposal, VerificationRun, ExperimentResult, SettingsData
+  RepairProposal, VerificationRun, ExperimentResult, SettingsData, PipelineResult
 } from "../types/api";
 
 const API_BASE = "http://127.0.0.1:8000/api";
 
+async function fetchApi(url: string, options: RequestInit = {}): Promise<Response> {
+  try {
+    return await fetch(url, options);
+  } catch (error: unknown) {
+    if (error instanceof TypeError) {
+      throw new Error(
+        `Cannot reach the AUTONOMA backend at ${new URL(API_BASE).origin}. ` +
+        "Check that the backend is running and allows requests from this page.",
+      );
+    }
+    throw error;
+  }
+}
+
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE}${endpoint}`;
-  const response = await fetch(url, {
+  const response = await fetchApi(url, {
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -56,11 +70,34 @@ export const api = {
     if (name) formData.append("name", name);
     if (description) formData.append("description", description);
 
-    const response = await fetch(`${API_BASE}/repositories/upload`, {
+    const response = await fetchApi(`${API_BASE}/repositories/upload`, {
       method: "POST",
       body: formData,
     });
     if (!response.ok) throw new Error(await response.text());
+    return response.json() as Promise<Repository>;
+  },
+  importRepositoryPair: async (file: File, gitUrl: string, name?: string, branch = "main") => {
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("git_url", gitUrl);
+    formData.append("branch", branch);
+    if (name) formData.append("name", name);
+
+    const response = await fetchApi(`${API_BASE}/repositories/import-pair`, {
+      method: "POST",
+      body: formData,
+    });
+    if (!response.ok) {
+      let errorDetail = "API Error";
+      try {
+        const errorJson = await response.json();
+        errorDetail = errorJson.detail || JSON.stringify(errorJson);
+      } catch {
+        errorDetail = await response.text();
+      }
+      throw new Error(errorDetail || `HTTP ${response.status}`);
+    }
     return response.json() as Promise<Repository>;
   },
   importGit: (name: string, git_url: string, branch = "main") =>
@@ -69,7 +106,10 @@ export const api = {
       body: JSON.stringify({ name, git_url, branch }),
     }),
   deleteRepository: (id: string) =>
-    request<void>(`/repositories/${id}`, { method: "DELETE" }),
+      request<{ repository_deleted: boolean; storage_deleted: boolean }>(
+        `/repositories/${id}`,
+        { method: "DELETE" },
+      ),
 
   // Files
   getFiles: (repoId: string) => request<RepositoryFile[]>(`/repositories/${repoId}/files`),
@@ -137,6 +177,20 @@ export const api = {
   verifyRepair: (repairId: string) =>
     request<VerificationRun>(`/repairs/${repairId}/verify`, { method: "POST" }),
   getVerification: (repairId: string) => request<VerificationRun>(`/repairs/${repairId}/verification`),
+  downloadVerifiedRepair: async (repairId: string) => {
+    const response = await fetchApi(`${API_BASE}/repairs/${repairId}/download`);
+    if (!response.ok) {
+      let errorDetail = "Unable to download corrected files.";
+      try {
+        const errorJson = await response.json();
+        errorDetail = errorJson.detail || JSON.stringify(errorJson);
+      } catch {
+        errorDetail = await response.text();
+      }
+      throw new Error(errorDetail || `HTTP ${response.status}`);
+    }
+    return response.blob();
+  },
 
   // Benchmark
   runBenchmark: (repoId: string, configurations = ["A", "B", "C", "D", "E"], test_budget = 10) =>
@@ -150,7 +204,7 @@ export const api = {
 
   // Full Pipeline
   runFullPipeline: (repoId: string, auto_approve_repairs = false) =>
-    request<any>(`/repositories/${repoId}/run-full-pipeline`, {
+    request<PipelineResult>(`/repositories/${repoId}/run-full-pipeline`, {
       method: "POST",
       body: JSON.stringify({ auto_approve_repairs }),
     }),

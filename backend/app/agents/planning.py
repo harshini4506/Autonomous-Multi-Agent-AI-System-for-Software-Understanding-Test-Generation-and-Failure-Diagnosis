@@ -20,7 +20,21 @@ class AIPlanningAgent(BaseAgent):
         res = await session.execute(stmt)
         analysis = res.scalars().first()
 
-        funcs = analysis.detected_functionalities if analysis else []
+        detected_functionalities = (
+            analysis.detected_functionalities if analysis else []
+        )
+        funcs = [
+            functionality
+            for functionality in detected_functionalities
+            if functionality.get("category") != "api"
+            and not str(functionality.get("name", "")).lower().startswith("test_")
+            and not any(
+                part.lower() in {"test", "tests"}
+                for part in str(functionality.get("target_file", ""))
+                .replace("\\", "/")
+                .split("/")
+            )
+        ]
         apis = analysis.detected_apis if analysis else []
 
         evidence_snippets = [
@@ -43,7 +57,8 @@ class AIPlanningAgent(BaseAgent):
             "Task: Generate a structured test plan with executable, concrete checks. "
             "Derive expected values only from explicit docstrings, type constraints, or API schemas. "
             "For every check include a call expression, an assertion expression, and a source citation. "
-            "If no documented oracle exists, set checks to [] and state that manual review is required."
+            "If no documented oracle exists, set checks to [] and explain that the scenario "
+            "cannot safely become an executable test from current repository evidence."
         )
 
         sys_prompt = (

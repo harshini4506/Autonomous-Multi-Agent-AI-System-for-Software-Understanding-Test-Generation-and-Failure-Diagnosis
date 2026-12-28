@@ -32,6 +32,7 @@ class Repository(Base):
     test_plans = relationship("TestPlan", back_populates="repository", cascade="all, delete-orphan")
     test_cases = relationship("TestCase", back_populates="repository", cascade="all, delete-orphan")
     executions = relationship("TestExecution", back_populates="repository", cascade="all, delete-orphan")
+    experiments = relationship("Experiment", back_populates="repository", cascade="all, delete-orphan")
     audit_events = relationship("AuditEvent", back_populates="repository", cascade="all, delete-orphan")
 
 
@@ -170,8 +171,8 @@ class TestExecution(Base):
 
     repository = relationship("Repository", back_populates="executions")
     results = relationship("TestResult", back_populates="execution", cascade="all, delete-orphan")
-    diagnoses = relationship("FailureDiagnosis", back_populates="execution")
-    verification_runs = relationship("VerificationRun", back_populates="execution")
+    diagnoses = relationship("FailureDiagnosis", back_populates="execution", cascade="all, delete-orphan")
+    verification_runs = relationship("VerificationRun", back_populates="execution", cascade="all, delete-orphan")
 
 
 class TestResult(Base):
@@ -218,7 +219,7 @@ class FailureDiagnosis(Base):
 
     execution = relationship("TestExecution", back_populates="diagnoses")
     test_result = relationship("TestResult", back_populates="diagnoses")
-    repair_proposals = relationship("RepairProposal", back_populates="diagnosis")
+    repair_proposals = relationship("RepairProposal", back_populates="diagnosis", cascade="all, delete-orphan")
 
 
 class RepairProposal(Base):
@@ -238,7 +239,7 @@ class RepairProposal(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     diagnosis = relationship("FailureDiagnosis", back_populates="repair_proposals")
-    verification_runs = relationship("VerificationRun", back_populates="repair_proposal")
+    verification_runs = relationship("VerificationRun", back_populates="repair_proposal", cascade="all, delete-orphan")
 
 
 class VerificationRun(Base):
@@ -276,6 +277,7 @@ class Experiment(Base):
     status = Column(String(50), default="COMPLETED")
     raw_results = Column(JSON, default=dict)
 
+    repository = relationship("Repository", back_populates="experiments")
     metrics = relationship("ExperimentMetric", back_populates="experiment", cascade="all, delete-orphan")
 
 

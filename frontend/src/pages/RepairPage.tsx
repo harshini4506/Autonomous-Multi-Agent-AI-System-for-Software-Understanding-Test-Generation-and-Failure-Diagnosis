@@ -1,15 +1,18 @@
 import React, { useState, useEffect } from "react";
-import { Repository, RepairProposal, VerificationRun, FailureDiagnosis } from "../types/api";
+import {
+  Repository, RepairProposal, VerificationRun, FailureDiagnosis, TestResult
+} from "../types/api";
 import { api } from "../services/api";
 import { DiffViewer } from "../components/DiffViewer";
 import { StatusBadge } from "../components/StatusBadge";
 import {
   ShieldCheck, CheckCircle2, XCircle, AlertTriangle,
-  Play, RefreshCw, FileDiff, Sparkles, Check, X
+  RefreshCw, Sparkles, Check, X, Download
 } from "lucide-react";
 
 interface RepairPageProps {
   repository: Repository | null;
+  proposalId?: string | null;
 }
 
 const NON_REPAIRABLE_DIAGNOSES = new Set([
@@ -18,22 +21,50 @@ const NON_REPAIRABLE_DIAGNOSES = new Set([
   "insufficient_evidence",
 ]);
 
-export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
+export const RepairPage: React.FC<RepairPageProps> = ({ repository, proposalId }) => {
   const [proposal, setProposal] = useState<RepairProposal | null>(null);
   const [verification, setVerification] = useState<VerificationRun | null>(null);
   const [loading, setLoading] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [diagnoses, setDiagnoses] = useState<FailureDiagnosis[]>([]);
+  const [failedTestResults, setFailedTestResults] = useState<TestResult[]>([]);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     if (repository) {
-      loadData();
+      void loadData();
     }
-  }, [repository]);
+  }, [repository?.id, proposalId]);
 
   const loadData = async () => {
     if (!repository) return;
     setProposal(null);
     setVerification(null);
+    setLoadError("");
+    if (proposalId) {
+      try {
+        const loadedProposal = await api.getRepair(proposalId);
+        setProposal(loadedProposal);
+        if (loadedProposal.status === "APPLIED") {
+          try {
+            setVerification(await api.getVerification(proposalId));
+          } catch (err: unknown) {
+            if (
+              !(err instanceof Error) ||
+              !err.message.includes("Verification run not found")
+            ) {
+              setLoadError(
+                err instanceof Error ? err.message : "Unable to load verification results.",
+              );
+            }
+          }
+        }
+      } catch (err: unknown) {
+        setLoadError(
+          err instanceof Error ? err.message : "Unable to load the repair proposal.",
+        );
+      }
+    }
     try {
       const execs = await api.getExecutions(repository.id);
       const failedExecution = execs.find(
@@ -42,13 +73,23 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
           (execution.failed_tests > 0 || execution.errored_tests > 0),
       );
       if (failedExecution) {
+        setFailedTestResults(
+          failedExecution.results.filter(
+            (result) => result.status === "FAILED" || result.status === "ERROR",
+          ),
+        );
         const diagList = await api.getDiagnoses(failedExecution.id);
         setDiagnoses(diagList);
       } else {
+        setFailedTestResults([]);
         setDiagnoses([]);
       }
-    } catch {
+    } catch (err: unknown) {
+      setFailedTestResults([]);
       setDiagnoses([]);
+      setLoadError(
+        err instanceof Error ? err.message : "Unable to load failure diagnoses.",
+      );
     }
   };
 
@@ -106,6 +147,30 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
     }
   };
 
+  const handleDownloadCorrectedFiles = async () => {
+    if (!proposal) return;
+    setDownloading(true);
+    try {
+      const archive = await api.downloadVerifiedRepair(proposal.id);
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "autonoma-corrected-files.zip";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err: unknown) {
+      alert(
+        `Download failed: ${
+          err instanceof Error ? err.message : "Unable to download corrected files."
+        }`,
+      );
+    } finally {
+      setDownloading(false);
+    }
+  };
+
   if (!repository) {
     return (
       <div className="p-8 text-center text-slate-500 rounded-xl border border-border bg-surface">
@@ -117,9 +182,20 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
   const canProposeRepair = diagnoses.some(
     (diagnosis) => !NON_REPAIRABLE_DIAGNOSES.has(diagnosis.classification),
   );
+  const proposalDiagnosis = diagnoses.find(
+    (diagnosis) => diagnosis.id === proposal?.diagnosis_id,
+  );
+  const repairFailures = proposalDiagnosis?.test_result_id
+    ? failedTestResults.filter((result) => result.id === proposalDiagnosis.test_result_id)
+    : failedTestResults;
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-300">
+          Could not load repair workflow data: {loadError}
+        </div>
+      )}
       {/* Top Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border">
         <div>
@@ -130,7 +206,7 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
           </div>
           <h2 className="text-xl font-bold text-white tracking-tight">Autonomous Repair & Independent Verification</h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Generates minimal non-destructive unified diff patches, requests human or automated review, and re-runs regression suites.
+            Your approval applies a patch to an isolated workspace. The imported project is updated only if independent verification passes.
           </p>
         </div>
 
@@ -168,6 +244,42 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
           sufficient evidence. Resolve the test environment or gather better
           evidence before proposing a code repair.
         </div>
+      )}
+
+      {repairFailures.length > 0 && (
+        <section className="rounded-xl border border-rose-500/30 bg-rose-950/10 p-4">
+          <h3 className="mb-3 text-sm font-bold text-rose-200">
+            {proposal ? "Failure linked to this repair" : "Failing tests"}
+          </h3>
+          <div className="space-y-3">
+            {repairFailures.map((result) => (
+              <article key={result.id} className="rounded-lg border border-border bg-[#05080f] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge status={result.status} size="sm" />
+                  {result.test_case?.category && (
+                    <span className="rounded bg-cyan-950 px-2 py-0.5 text-[10px] font-mono uppercase text-cyan-300">
+                      {result.test_case.category}
+                    </span>
+                  )}
+                  <span className="text-xs font-semibold text-slate-100">{result.test_name}</span>
+                </div>
+                <p className="mt-2 text-xs text-slate-300">
+                  {result.test_case?.target_functionality || `Repository test: ${result.test_name}`}
+                </p>
+                {result.test_case?.expected_outcome && (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Expected: {result.test_case.expected_outcome}
+                  </p>
+                )}
+                {result.error_message && (
+                  <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap text-[11px] text-rose-200">
+                    {result.error_message}
+                  </pre>
+                )}
+              </article>
+            ))}
+          </div>
+        </section>
       )}
 
       {proposal ? (
@@ -236,7 +348,23 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
                   <ShieldCheck className="w-5 h-5 text-emerald-400" />
                   <h3 className="text-sm font-bold text-white">Independent Verification Verdict</h3>
                 </div>
-                <StatusBadge status={verification.status} size="lg" />
+                <div className="flex items-center gap-2">
+                  <StatusBadge status={verification.status} size="lg" />
+                  {verification.status === "VERIFIED" &&
+                    verification.verification_evidence?.source_update?.status === "updated" && (
+                      <button
+                        type="button"
+                        onClick={handleDownloadCorrectedFiles}
+                        disabled={downloading}
+                        className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                      >
+                        {downloading
+                          ? <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          : <Download className="h-3.5 w-3.5" />}
+                        Download corrected files
+                      </button>
+                    )}
+                </div>
               </div>
 
               {/* Pre vs Post Comparison Table */}
@@ -274,6 +402,27 @@ export const RepairPage: React.FC<RepairPageProps> = ({ repository }) => {
               <div className="p-3.5 rounded-lg bg-surface-raised border border-border text-xs text-slate-300">
                 <span className="text-slate-400 font-semibold block mb-0.5">Verification Evidence:</span>
                 <p className="text-slate-200">{verification.final_recommendation}</p>
+                {verification.status !== "VERIFIED" && (
+                  <p className="mt-2 text-amber-300">
+                    The imported project was left unchanged because verification did not pass.
+                  </p>
+                )}
+                {verification.verification_evidence?.source_update?.status === "updated" && (
+                  <div className="mt-2 text-emerald-300">
+                    <span className="font-semibold">Updated project files:</span>
+                    <ul className="mt-1 list-inside list-disc font-mono text-[11px]">
+                      {verification.verification_evidence.source_update.files.map((file: string) => (
+                        <li key={file}>{file}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {verification.verification_evidence?.source_update?.status === "not_updated" && (
+                  <p className="mt-2 text-amber-300">
+                    The patch passed in the isolated workspace, but the imported project
+                    was not changed: {verification.verification_evidence.source_update.message}
+                  </p>
+                )}
                 <div className="mt-2 text-[11px] font-mono text-slate-400 flex gap-4">
                   <span>Tests Passed: {verification.verification_evidence?.passed_tests}</span>
                   <span>Duration: {verification.verification_evidence?.duration_seconds}s</span>

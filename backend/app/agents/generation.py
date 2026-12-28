@@ -1,8 +1,8 @@
 import asyncio
 import ast
 import json
+import os
 import re
-import sys
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,8 +28,10 @@ class TestGenerationAgent(BaseAgent):
     ) -> List[TestCase]:
         existing_stmt = select(TestCase).where(TestCase.test_plan_id == test_plan.id)
         existing_result = await session.execute(existing_stmt)
+        existing_cases = existing_result.scalars().all()
         cases_by_file_path = {
-            case.file_path: case for case in existing_result.scalars().all()
+            case.file_path: case for case in existing_cases
+            if case.file_path.replace("\\", "/").startswith("tests/generated/")
         }
         generated_cases: List[TestCase] = []
         new_cases: List[TestCase] = []
@@ -56,6 +58,12 @@ class TestGenerationAgent(BaseAgent):
             name, code, valid, error = await self._generate_test_code(
                 scenario, source
             )
+            if not valid or not code:
+                if existing_case:
+                    await session.delete(existing_case)
+                    cases_by_file_path.pop(file_path, None)
+                continue
+
             case = existing_case or TestCase(
                 id=str(uuid.uuid4()),
                 repository_id=repository.id,
@@ -85,6 +93,11 @@ class TestGenerationAgent(BaseAgent):
             await session.flush()
             await self._gate_generated_tests(session, repository, executable_cases)
 
+        generated_cases.extend(
+            await self._discover_repository_tests(
+                session, repository, test_plan, existing_cases
+            )
+        )
         repository.status = "GENERATED"
         await self.log_audit(
             session,
@@ -93,10 +106,195 @@ class TestGenerationAgent(BaseAgent):
             details={
                 "count": len(generated_cases),
                 "all_valid": all(case.syntax_valid for case in generated_cases),
-                "awaiting_approval": len(generated_cases),
+                "awaiting_approval": sum(
+                    not case.is_approved for case in generated_cases
+                ),
             },
         )
         return generated_cases
+
+    @staticmethod
+    def _test_functions(
+        nodes: List[ast.stmt], class_name: str = ""
+    ) -> List[Tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:
+        found = []
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                found.extend(
+                    TestGenerationAgent._test_functions(node.body, node.name)
+                )
+            elif (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name.startswith("test_")
+            ):
+                found.append((node, class_name))
+        return found
+
+    async def _discover_repository_tests(
+        self,
+        session: AsyncSession,
+        repository: Repository,
+        test_plan: TestPlan,
+        existing_cases: List[TestCase],
+    ) -> List[TestCase]:
+        repository_root = Path(repository.disk_path).resolve()
+        existing_source_cases = {}
+        for case in existing_cases:
+            if case.file_path.replace("\\", "/").startswith("tests/generated/"):
+                continue
+            test_classname = next(
+                (
+                    reference.get("test_classname")
+                    for reference in case.source_references or []
+                    if reference.get("origin") == "repository_test"
+                ),
+                "",
+            )
+            existing_source_cases[
+                (case.file_path, test_classname, case.name)
+            ] = case
+
+        discovered = []
+        excluded_directories = {
+            ".git", ".venv", "venv", "node_modules", "__pycache__",
+        }
+        for test_path in sorted(repository_root.rglob("*.py")):
+            if (
+                test_path.is_symlink()
+                or any(part.lower() in excluded_directories for part in test_path.parts)
+                or not SecuritySandbox.is_safe_subpath(
+                    repository_root, test_path.resolve()
+                )
+            ):
+                continue
+            relative_path = test_path.relative_to(repository_root).as_posix()
+            normalized_path = relative_path.lower()
+            if (
+                normalized_path.startswith("tests/generated/")
+                or not (
+                    "tests" in {part.lower() for part in Path(relative_path).parts}
+                    or Path(relative_path).name.lower().startswith("test_")
+                    or Path(relative_path).name.lower().endswith("_test.py")
+                )
+            ):
+                continue
+            try:
+                if test_path.stat().st_size > 1024 * 1024:
+                    continue
+                source = test_path.read_text(encoding="utf-8")
+                tree = ast.parse(source)
+            except (OSError, UnicodeError, SyntaxError):
+                continue
+
+            imported_functions = {}
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    for alias in node.names:
+                        imported_functions[alias.asname or alias.name] = node.module
+            module_name = relative_path[:-3].replace("/", ".").replace("\\", ".")
+
+            for function, class_name in self._test_functions(tree.body):
+                test_classname = (
+                    f"{module_name}.{class_name}" if class_name else module_name
+                )
+                calls = set()
+                assertions = []
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Call):
+                        if isinstance(node.func, ast.Name):
+                            calls.add(node.func.id)
+                        elif isinstance(node.func, ast.Attribute):
+                            calls.add(node.func.attr)
+                            if node.func.attr.startswith("assert"):
+                                assertion = ast.get_source_segment(source, node)
+                                if assertion:
+                                    assertions.append(" ".join(assertion.split()))
+                    elif isinstance(node, ast.Assert):
+                        assertion = ast.get_source_segment(source, node)
+                        if assertion:
+                            assertions.append(" ".join(assertion.split()))
+
+                target_symbol = ""
+                target_file = relative_path
+                for name, module in imported_functions.items():
+                    if name not in calls:
+                        continue
+                    module_path = (
+                        repository_root
+                        / (module.replace(".", os.sep) + ".py")
+                    ).resolve()
+                    if not module_path.is_file():
+                        module_path = (
+                            repository_root
+                            / module.replace(".", os.sep)
+                            / "__init__.py"
+                        ).resolve()
+                    if (
+                        SecuritySandbox.is_safe_subpath(repository_root, module_path)
+                        and module_path.is_file()
+                    ):
+                        target_symbol = name
+                        target_file = module_path.relative_to(repository_root).as_posix()
+                        break
+
+                readable_name = re.sub(
+                    r"^test_", "", function.name
+                ).replace("_", " ")
+                description = ast.get_docstring(function) or (
+                    f"Exercises {readable_name}."
+                )
+                lowered_name = function.name.lower()
+                category = (
+                    "negative"
+                    if any(term in lowered_name for term in (
+                        "reject", "invalid", "empty", "unsupported", "error",
+                    ))
+                    else "boundary"
+                    if any(term in lowered_name for term in (
+                        "boundary", "long", "limit", "maximum", "minimum", "chunk",
+                    ))
+                    else "functional"
+                )
+                expected_outcome = (
+                    "Assertions: " + "; ".join(dict.fromkeys(assertions[:3]))
+                    if assertions
+                    else "The existing repository test completes without an error."
+                )
+                case = existing_source_cases.get(
+                    (relative_path, test_classname, function.name)
+                )
+                if case is None:
+                    case = TestCase(
+                        id=str(uuid.uuid4()),
+                        repository_id=repository.id,
+                        test_plan_id=test_plan.id,
+                        file_path=relative_path,
+                    )
+                    session.add(case)
+
+                function_source = ast.get_source_segment(source, function) or ""
+                case.name = function.name
+                case.category = category
+                case.priority = "high"
+                case.target_functionality = (
+                    f"{target_symbol}: {description}" if target_symbol else description
+                )
+                case.target_file = target_file
+                case.source_references = [{
+                    "file": relative_path,
+                    "line": function.lineno,
+                    "origin": "repository_test",
+                    "test_classname": test_classname,
+                }]
+                case.preconditions = "Run the repository's existing test suite."
+                case.expected_outcome = expected_outcome
+                case.generated_code = function_source
+                case.syntax_valid = bool(function_source)
+                case.syntax_error = ""
+                case.is_approved = True
+                discovered.append(case)
+
+        return discovered
 
     async def _gate_generated_tests(
         self,
@@ -116,12 +314,31 @@ class TestGenerationAgent(BaseAgent):
             target.write_text(case.generated_code, encoding="utf-8")
             test_paths.append(case.file_path)
 
-        command = [
-            sys.executable, "-m", "pytest", "--collect-only", "-q", *test_paths
-        ]
         from backend.app.agents.execution import TestExecutionAgent
 
-        env = TestExecutionAgent._test_environment(workspace)
+        execution_agent = TestExecutionAgent()
+        try:
+            python_executable, uses_repository_environment = (
+                await execution_agent.prepare_repository_environment(
+                    workspace, repository.id
+                )
+            )
+        except RuntimeError as exc:
+            for case in cases:
+                case.syntax_valid = False
+                case.syntax_error = f"Repository dependency setup failed: {exc}"
+            return
+
+        command = [
+            python_executable, "-m", "pytest", "--collect-only", "-q", *test_paths
+        ]
+        env = execution_agent._test_environment(
+            workspace,
+            include_user_site=not uses_repository_environment,
+            python_executable=(
+                python_executable if uses_repository_environment else None
+            ),
+        )
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -154,7 +371,7 @@ class TestGenerationAgent(BaseAgent):
                 case.syntax_error = f"pytest --collect-only failed:\n{detail}"
             return
 
-        execution = await TestExecutionAgent().run(
+        execution = await execution_agent.run(
             session=session,
             repository=repository,
             run_type="generation_gate",
@@ -178,6 +395,21 @@ class TestGenerationAgent(BaseAgent):
         function_name = f"test_{scenario_id}_behavior"
         checks = scenario.get("checks", [])
         source_functions = self._source_functions(source)
+        fallback = self._docstring_contract_test(
+            scenario, source_functions, function_name
+        )
+        if fallback:
+            return function_name, fallback, True, ""
+        if not checks:
+            return (
+                function_name,
+                "",
+                False,
+                "No contract-grounded behavioral test could be generated because the "
+                "repository evidence does not define a verifiable expected result. "
+                "Existing repository tests remain eligible for automatic execution.",
+            )
+
         prompt = (
             "Write exactly one executable pytest function as Python source. "
             "Use only the supplied checks as assertions; do not invent expected values. "
@@ -207,17 +439,13 @@ class TestGenerationAgent(BaseAgent):
         except (SyntaxError, ValueError, TypeError):
             pass
 
-        fallback = self._docstring_contract_test(
-            scenario, source_functions, function_name
-        )
-        if fallback:
-            return function_name, fallback, True, ""
-
         return (
             function_name,
             "",
             False,
-            "No contract-grounded behavioral test could be generated; manual review required.",
+            "No contract-grounded behavioral test could be generated because the "
+            "repository evidence does not define a verifiable expected result. "
+            "Existing repository tests remain eligible for automatic execution.",
         )
 
     @staticmethod

@@ -32,7 +32,10 @@ async def propose_repair(diag_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Execution not found")
 
     agent = RepairAgent()
-    proposal = await agent.run(db, diagnosis, execution.workspace_path)
+    try:
+        proposal = await agent.run(db, diagnosis, execution.workspace_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     await db.commit()
     await db.refresh(proposal)
     return proposal

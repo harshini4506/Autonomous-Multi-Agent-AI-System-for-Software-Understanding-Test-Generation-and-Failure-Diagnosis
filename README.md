@@ -13,7 +13,7 @@
 
 **AUTONOMA** is an end-to-end, research-oriented, full-stack platform combining **Large Language Models (LLMs)**, **Retrieval-Augmented Generation (RAG)**, **Multi-Agent Orchestration**, **Abstract Syntax Tree (AST) code analysis**, and **workspace-isolated software testing**.
 
-The platform ingests software repositories (via ZIP upload or Git clone), parses source code into a symbol knowledge graph, derives test scenarios from repository evidence, and generates tests only when a behavioral oracle can be grounded in source contracts or a configured LLM response. Generated tests are collection-checked, run against a workspace copy, and remain unapproved until reviewed. Failures are classified across a six-class taxonomy; candidate repairs are AST-checked and compared with pre-repair test results before verification.
+The platform ingests software repositories (via ZIP upload or Git clone), parses source code into a symbol knowledge graph, derives test scenarios from repository evidence, and generates tests only when a behavioral oracle can be grounded in source contracts or a configured LLM response. In mock mode, planning uses the analyzed repository inventory instead of a sample-specific plan; unsupported assertions are not fabricated, while existing repository tests remain available for automatic execution. When a ZIP and Git URL are supplied together, their project-file manifests are compared first; mismatches are rejected, and matching sources are imported and processed as one repository. Generated tests are collection-checked and run against a workspace copy. Failures are classified across a six-class taxonomy; candidate repairs are AST-checked and compared with pre-repair test results before verification.
 
 ---
 
@@ -70,13 +70,16 @@ The backend implements seven specialized, decoupled agents operating across a co
    - Maps full traceability between source files, requirements, and test scenarios.
 
 3. **Test Generation Agent (`backend/app/agents/generation.py`)**:
-   - Synthesizes executable pytest and HTTPX test suites.
+   - Discovers existing repository tests and exposes their source assertions and descriptions as executable cases.
+   - Synthesizes additional tests only when repository evidence provides a verifiable behavioral contract.
    - Reuses repository models, fixtures, and imports.
    - **AST Syntax Validation**: Parses generated source via `ast.parse` before writing to disk, ensuring zero syntax errors.
    - Attaches scenario metadata and requirement references.
 
 4. **Test Execution Agent (`backend/app/agents/execution.py`)**:
    - Creates a disposable workspace copy of the repository (`backend/data/workspaces/exec_*`).
+   - For repositories with `requirements.txt`, creates a cached, repository-specific Python virtual environment and installs binary-compatible dependencies referenced by module-level imports; omitted optional/lazy requirements are reported in execution logs.
+   - Keeps repository dependencies out of AUTONOMA's backend environment; requirements-file options, direct URLs, and local paths are rejected.
    - Executes tests via subprocess (`coverage run -m pytest tests -v --tb=short`).
    - Enforces strict timeouts and command allowlisting.
    - Captures stdout, stderr, exit codes, and durations.
@@ -98,8 +101,8 @@ The backend implements seven specialized, decoupled agents operating across a co
 6. **Repair Agent (`backend/app/agents/repair.py`)**:
    - Synthesizes minimal non-destructive patches formatted as unified diffs.
    - **Safety Invariant**: Enforces policy preventing deletion or weakening of assertions.
-   - Never alters the user's primary working repository directly.
-   - Applies approved patches strictly inside the designated disposable workspace.
+   - Applies user-approved patches strictly inside the designated disposable workspace first.
+   - Promotes a patch to the imported project only after independent verification passes and the original source still matches.
 
 7. **Verification Agent (`backend/app/agents/verification.py`)**:
    - Re-executes the test suite and regression tests against the patched workspace.
@@ -140,6 +143,7 @@ The platform implements multi-layer defense against malicious or untrusted repos
 - **Secret Redaction**: Regex-based secret detection redacts tokens (`sk-...`, `ghp_...`, passwords, AWS keys) with `***REDACTED***` prior to prompt creation and log storage.
 - **Secret Exclusion**: Repository indexing skips `.env*`, key/certificate, and SQLite database files.
 - **Workspace Isolation**: Each execution runs in a disposable repository copy (`data/workspaces/exec_*`), and the test subprocess receives an environment-variable allowlist. This is not an OS sandbox: network access, CPU/memory, and child processes are not restricted.
+- **Dependency Isolation**: Repository `requirements.txt` packages are installed into a separate cached virtual environment. Binary distributions only are accepted; dependency installation and tests still require OS-level isolation for untrusted repositories.
 - **Command Allowlisting**: Only approved test commands (`pytest`, `coverage`, `python`) are executed; destructive commands (`rm -rf`, format, arbitrary shell piping) are immediately rejected.
 
 ---
@@ -243,7 +247,8 @@ cp .env.example .env
 ```
 
 Repairs are not auto-approved by default. Verification is permitted only after a safety-checked
-patch has been applied to the isolated workspace.
+patch has been applied to the isolated workspace. A verified patch updates the imported project
+only after explicit approval; the verification result lists the changed files.
 
 For an OpenAI-compatible custom provider, select **Custom OpenAI-Compatible** on the Settings page,
 enter its API base URL and model, optionally add the API key, then save and test connectivity.
@@ -275,12 +280,12 @@ The system bundles a deterministic real-world microservice (`FastAPI E-Commerce 
 1. **Step 1: Open Dashboard**: Navigate to `http://127.0.0.1:5173/`. The seeded `FastAPI E-Commerce Core` repository is automatically selected.
 2. **Step 2: Run Autonomous Pipeline**: Click **"Run Autonomous Pipeline"** in the top navigation header.
 3. **Step 3: Repository Understanding**: The agent parses the AST, identifies `calculate_discount` and `calculate_cart_total`, extracts API endpoints, and indexes semantic chunks.
-4. **Step 4: AI Planning & Test Generation**: Synthesizes functional, negative, boundary, and API tests.
-5. **Step 5: Baseline Test Gate**: Generated test files are collection-checked and run against a workspace copy. A source-documented discount ceiling test can expose the sample's uncapped VIP discount; tests without a supported oracle remain unapproved and are not executed.
+4. **Step 4: AI Planning & Test Generation**: Shows the evidence-based scenario matrix (positive, negative, boundary, and API) with descriptions, preconditions, and expected outcomes. The matrix is finite and does not claim to enumerate every possible input.
+5. **Step 5: Test Execution**: Runs every valid generated test and discovered repository test in an isolated workspace; the Execution page shows individual pass, fail, skip, and error results. Scenarios without a verifiable oracle remain visible as planned scenarios but are not turned into fabricated assertions.
 6. **Step 6: Failure Diagnosis**: The agent pinpoints `AssertionError: assert 240.0 <= 100.0`, classifies the failure as a `potential_application_defect`, and assigns 91% confidence.
 7. **Step 7: Repair Proposal**: A configured LLM may propose a patch. The deterministic fallback does not invent a sample-specific fix; missing or unsafe proposals are rejected.
-8. **Step 8: Independent Verification**: An accepted patch is applied only in the disposable workspace. The Verification Agent compares the diagnosed test and previously passing tests with their pre-repair results.
-9. **Step 9: Verification Outcome**: A repair is marked **`VERIFIED`** only when the diagnosed test transitions to passing and no baseline-passing test regresses. Missing comparison evidence is reported as inconclusive.
+8. **Step 8: Independent Verification**: A user-approved patch is applied in the disposable workspace. The Verification Agent compares the diagnosed test and previously passing tests with their pre-repair results.
+9. **Step 9: Verification Outcome**: A repair is marked **`VERIFIED`** only when the diagnosed test transitions to passing and no baseline-passing test regresses. Only then is the approved patch promoted to the imported project, provided its source has not changed since proposal; the changed file is reported and can be downloaded as a ZIP from the Repair page. Missing comparison evidence is reported as inconclusive and leaves the project unchanged.
 
 ---
 
@@ -314,6 +319,7 @@ backend/tests/test_end_to_end_pipeline.py::test_full_autonomous_testing_and_self
 - `GET /api/repositories` - List all registered repositories.
 - `POST /api/repositories/upload` - Safe ZIP archive upload with traversal validation.
 - `POST /api/repositories/import-git` - Shallow Git clone into disposable workspace.
+- `POST /api/repositories/import-pair` - Compare ZIP and Git project files, then import and process one repository only when they match.
 - `GET /api/repositories/{id}/files` - File inventory with line counts and AST summaries.
 - `POST /api/repositories/{id}/analyze` - Trigger Agent 1 Repository Understanding.
 - `GET /api/repositories/{id}/graph` - Retrieve entity-relationship Knowledge Graph nodes and edges.
@@ -324,8 +330,9 @@ backend/tests/test_end_to_end_pipeline.py::test_full_autonomous_testing_and_self
 - `POST /api/repositories/{id}/execute` - Trigger Agent 4 Test Execution in isolated workspace.
 - `POST /api/executions/{id}/diagnose` - Trigger Agent 5 Failure Diagnosis (6-class taxonomy).
 - `POST /api/diagnoses/{id}/propose-repair` - Trigger Agent 6 Repair Agent (unified diff synthesis).
-- `POST /api/repairs/{id}/approve` - Approve patch and apply to disposable workspace.
-- `POST /api/repairs/{id}/verify` - Trigger Agent 7 Independent Verification and regression check.
+- `POST /api/repairs/{id}/approve` - Explicitly approve patch and apply to disposable workspace.
+- `POST /api/repairs/{id}/verify` - Trigger Agent 7 verification; passing approved patches are promoted to the imported project.
+- `GET /api/repairs/{id}/download` - Download source files from a verified repair as a ZIP archive.
 - `POST /api/repositories/{id}/benchmark` - Execute comparative ablation study (Configurations A-E).
 - `GET /api/repositories/{id}/benchmark/export-csv` - Export empirical metrics as CSV.
 - `GET /api/repositories/{id}/benchmark/export-json` - Export research report as JSON.

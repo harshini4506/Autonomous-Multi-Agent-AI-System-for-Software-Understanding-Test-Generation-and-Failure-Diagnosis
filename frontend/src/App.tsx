@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Repository, TestExecution, TestCase } from "./types/api";
+import { Repository } from "./types/api";
 import { api } from "./services/api";
 import { Header } from "./components/Header";
 import { Sidebar, TabKey } from "./components/Sidebar";
@@ -18,10 +18,9 @@ export const App: React.FC = () => {
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<Repository | null>(null);
   const [currentTab, setCurrentTab] = useState<TabKey>("dashboard");
-  const [executions, setExecutions] = useState<TestExecution[]>([]);
-  const [tests, setTests] = useState<TestCase[]>([]);
   const [serverHealthy, setServerHealthy] = useState(false);
   const [isRunningPipeline, setIsRunningPipeline] = useState(false);
+  const [repairProposalId, setRepairProposalId] = useState<string | null>(null);
 
   useEffect(() => {
     checkHealth();
@@ -31,12 +30,6 @@ export const App: React.FC = () => {
     }, 15000);
     return () => clearInterval(interval);
   }, []);
-
-  useEffect(() => {
-    if (selectedRepo) {
-      loadRepoTelemetry(selectedRepo.id);
-    }
-  }, [selectedRepo]);
 
   const checkHealth = async () => {
     try {
@@ -51,22 +44,9 @@ export const App: React.FC = () => {
     try {
       const list = await api.getRepositories();
       setRepositories(list);
-      if (!selectedRepo || !list.some((repo) => repo.id === selectedRepo.id)) {
-        setSelectedRepo(list[0] || null);
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const loadRepoTelemetry = async (repoId: string) => {
-    try {
-      const [execList, testList] = await Promise.all([
-        api.getExecutions(repoId).catch(() => []),
-        api.getTests(repoId).catch(() => []),
-      ]);
-      setExecutions(execList);
-      setTests(testList);
+      setSelectedRepo((current) =>
+        list.find((repo) => repo.id === current?.id) || list[0] || null,
+      );
     } catch (err) {
       console.error(err);
     }
@@ -87,11 +67,12 @@ export const App: React.FC = () => {
         );
       }
       await loadRepositories();
-      await loadRepoTelemetry(selectedRepo.id);
       // Show the repair proposal for review, or return to the dashboard if none was created.
       if (res.stages_completed?.includes("REPAIR")) {
+        setRepairProposalId(res.repair_proposal_id ?? null);
         setCurrentTab("repair");
       } else {
+        setRepairProposalId(null);
         setCurrentTab("dashboard");
       }
     } catch (err: any) {
@@ -110,10 +91,7 @@ export const App: React.FC = () => {
         onRunPipeline={handleRunFullPipeline}
         isRunningPipeline={isRunningPipeline}
         serverHealthy={serverHealthy}
-        onRefresh={() => {
-          loadRepositories();
-          if (selectedRepo) loadRepoTelemetry(selectedRepo.id);
-        }}
+        onRefresh={loadRepositories}
       />
 
       <div className="flex flex-1 overflow-hidden">
@@ -123,10 +101,7 @@ export const App: React.FC = () => {
           <div className="max-w-7xl mx-auto">
             {currentTab === "dashboard" && (
               <DashboardPage
-                repositories={repositories}
                 selectedRepo={selectedRepo}
-                executions={executions}
-                tests={tests}
                 onNavigate={(t) => setCurrentTab(t)}
                 onRunPipeline={handleRunFullPipeline}
               />
@@ -138,6 +113,10 @@ export const App: React.FC = () => {
                 selectedRepo={selectedRepo}
                 onSelectRepo={(r) => setSelectedRepo(r)}
                 onRefresh={loadRepositories}
+                onNavigateToTab={(tab, proposalId) => {
+                  setRepairProposalId(proposalId ?? null);
+                  setCurrentTab(tab);
+                }}
               />
             )}
 
@@ -174,7 +153,10 @@ export const App: React.FC = () => {
             )}
 
             {currentTab === "repair" && (
-              <RepairPage repository={selectedRepo} />
+              <RepairPage
+                repository={selectedRepo}
+                proposalId={repairProposalId}
+              />
             )}
 
             {currentTab === "research" && (

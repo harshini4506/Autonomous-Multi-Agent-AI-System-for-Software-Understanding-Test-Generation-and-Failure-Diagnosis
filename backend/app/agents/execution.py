@@ -1,7 +1,11 @@
 import asyncio
+import ast
+import hashlib
 import json
 import os
+import re
 import site
+import shutil
 import sys
 import time
 import uuid
@@ -23,6 +27,10 @@ from backend.app.database.models import (
 )
 from backend.app.security.sandbox import SecuritySandbox
 
+DEPENDENCY_SETUP_TIMEOUT_SECONDS = 1800
+MAX_REQUIREMENTS_FILE_BYTES = 1024 * 1024
+_ENVIRONMENT_LOCKS: Dict[str, asyncio.Lock] = {}
+
 
 class TestExecutionAgent(BaseAgent):
     def __init__(self):
@@ -41,6 +49,7 @@ class TestExecutionAgent(BaseAgent):
         test_paths: Optional[List[str]] = None,
     ) -> TestExecution:
         workspace_id = f"exec_{uuid.uuid4().hex[:10]}"
+        self.dependency_warnings: List[str] = []
         if custom_workspace_path and Path(custom_workspace_path).exists():
             workspace_dir = Path(custom_workspace_path).resolve()
         else:
@@ -65,6 +74,9 @@ class TestExecutionAgent(BaseAgent):
         )
 
         for case in selected_test_cases:
+            relative_path = (case.file_path or "").replace("\\", "/")
+            if not relative_path.startswith("tests/generated/"):
+                continue
             target_path = (workspace_dir / case.file_path).resolve()
             if not SecuritySandbox.is_safe_subpath(workspace_dir, target_path):
                 raise ValueError(f"Generated test path escapes workspace: {case.file_path}")
@@ -86,7 +98,18 @@ class TestExecutionAgent(BaseAgent):
         session.add(execution)
         await session.flush()
 
-        python_exe = sys.executable
+        dependency_setup_error = ""
+        try:
+            python_exe, uses_repository_environment = (
+                await self.prepare_repository_environment(
+                    workspace_dir, repository.id
+                )
+            )
+        except RuntimeError as exc:
+            python_exe = sys.executable
+            uses_repository_environment = False
+            dependency_setup_error = str(exc)
+
         pytest_targets = test_paths or ["tests"]
         for test_path in pytest_targets:
             target = (workspace_dir / test_path).resolve()
@@ -99,66 +122,75 @@ class TestExecutionAgent(BaseAgent):
             "-m", "pytest", *pytest_targets, "-v", "--tb=short",
             f"--junitxml={report_path}",
         ]
-        env = self._test_environment(workspace_dir)
+        env = self._test_environment(
+            workspace_dir,
+            include_user_site=not uses_repository_environment,
+            python_executable=python_exe if uses_repository_environment else None,
+        )
         started = time.monotonic()
         stdout_text = ""
-        stderr_text = ""
+        stderr_text = dependency_setup_error
         exit_code = 1
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(workspace_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
+        if not dependency_setup_error:
             try:
-                out_bytes, err_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=float(settings.TEST_TIMEOUT_SECONDS)
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(workspace_dir),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
                 )
-                stdout_text = out_bytes.decode("utf-8", errors="replace")
-                stderr_text = err_bytes.decode("utf-8", errors="replace")
-                exit_code = proc.returncode if proc.returncode is not None else 1
-            except asyncio.TimeoutError:
-                proc.kill()
-                out_bytes, err_bytes = await proc.communicate()
-                stdout_text = out_bytes.decode("utf-8", errors="replace")
-                stderr_text = err_bytes.decode("utf-8", errors="replace")
-                stderr_text += f"\n[Execution timed out after {settings.TEST_TIMEOUT_SECONDS}s]"
-                exit_code = 124
-        except OSError as exc:
-            stderr_text = f"Subprocess execution failed: {exc}"
-            exit_code = 1
+                try:
+                    out_bytes, err_bytes = await asyncio.wait_for(
+                        proc.communicate(), timeout=float(settings.TEST_TIMEOUT_SECONDS)
+                    )
+                    stdout_text = out_bytes.decode("utf-8", errors="replace")
+                    stderr_text = err_bytes.decode("utf-8", errors="replace")
+                    exit_code = proc.returncode if proc.returncode is not None else 1
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    out_bytes, err_bytes = await proc.communicate()
+                    stdout_text = out_bytes.decode("utf-8", errors="replace")
+                    stderr_text = err_bytes.decode("utf-8", errors="replace")
+                    stderr_text += f"\n[Execution timed out after {settings.TEST_TIMEOUT_SECONDS}s]"
+                    exit_code = 124
+            except OSError as exc:
+                stderr_text = f"Subprocess execution failed: {exc}"
+                exit_code = 1
+        if self.dependency_warnings:
+            warning_text = "\n".join(self.dependency_warnings)
+            stderr_text = f"{stderr_text}\n{warning_text}".strip()
         duration = time.monotonic() - started
 
         line_cov = 0.0
         branch_cov = 0.0
         cov_details = {}
-        try:
-            cov_proc = await asyncio.create_subprocess_exec(
-                python_exe, "-m", "coverage", "json", "-o", "coverage.json",
-                cwd=str(workspace_dir), env=env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            _, cov_stderr = await cov_proc.communicate()
-            if cov_proc.returncode == 0:
-                cov_file = workspace_dir / "coverage.json"
-                cov_data = json.loads(cov_file.read_text(encoding="utf-8"))
-                totals = cov_data.get("totals", {})
-                line_cov = round(float(totals.get("percent_covered", 0.0)), 2)
-                num_branches = int(totals.get("num_branches", 0))
-                covered_branches = int(totals.get("covered_branches", 0))
-                branch_cov = round(
-                    covered_branches / num_branches * 100, 2
-                ) if num_branches else 0.0
-                cov_details = totals
-            elif cov_stderr:
-                self.logger.warning(
-                    "Coverage report failed: %s",
-                    cov_stderr.decode("utf-8", errors="replace")[:1000],
+        if not dependency_setup_error:
+            try:
+                cov_proc = await asyncio.create_subprocess_exec(
+                    python_exe, "-m", "coverage", "json", "-o", "coverage.json",
+                    cwd=str(workspace_dir), env=env,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            self.logger.warning("Unable to read coverage report: %s", exc)
+                _, cov_stderr = await cov_proc.communicate()
+                if cov_proc.returncode == 0:
+                    cov_file = workspace_dir / "coverage.json"
+                    cov_data = json.loads(cov_file.read_text(encoding="utf-8"))
+                    totals = cov_data.get("totals", {})
+                    line_cov = round(float(totals.get("percent_covered", 0.0)), 2)
+                    num_branches = int(totals.get("num_branches", 0))
+                    covered_branches = int(totals.get("covered_branches", 0))
+                    branch_cov = round(
+                        covered_branches / num_branches * 100, 2
+                    ) if num_branches else 0.0
+                    cov_details = totals
+                elif cov_stderr:
+                    self.logger.warning(
+                        "Coverage report failed: %s",
+                        cov_stderr.decode("utf-8", errors="replace")[:1000],
+                    )
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                self.logger.warning("Unable to read coverage report: %s", exc)
 
         combined_logs = f"STDOUT:\n{stdout_text}\n\nSTDERR:\n{stderr_text}"
         sanitized_logs = SecuritySandbox.redact_secrets(combined_logs)
@@ -170,14 +202,29 @@ class TestExecutionAgent(BaseAgent):
             except (ET.ParseError, OSError) as exc:
                 report_error = f"Invalid JUnit report: {exc}"
         else:
-            report_error = "JUnit report was not produced; tests were not collected."
+            report_error = dependency_setup_error or (
+                "JUnit report was not produced; tests were not collected."
+            )
 
         counts = {"PASSED": 0, "FAILED": 0, "SKIPPED": 0, "ERROR": 0}
         seen_case_ids = set()
         for test_key, (status, detail, test_duration, test_name) in junit_results.items():
-            matching_case = next(
-                (case for case in selected_test_cases if case.name == test_name), None
-            )
+            test_classname = test_key.rpartition("::")[0]
+            matching_case = None
+            for case in selected_test_cases:
+                if case.name != test_name:
+                    continue
+                source_classname = next(
+                    (
+                        reference.get("test_classname")
+                        for reference in case.source_references or []
+                        if reference.get("origin") == "repository_test"
+                    ),
+                    "",
+                )
+                if not source_classname or source_classname == test_classname:
+                    matching_case = case
+                    break
             if matching_case:
                 seen_case_ids.add(matching_case.id)
             counts[status] += 1
@@ -278,19 +325,291 @@ class TestExecutionAgent(BaseAgent):
         return execution
 
     @staticmethod
-    def _test_environment(workspace_dir: Path) -> Dict[str, str]:
+    def _venv_python_path(environment_dir: Path) -> Path:
+        if os.name == "nt":
+            return environment_dir / "Scripts" / "python.exe"
+        return environment_dir / "bin" / "python"
+
+    @staticmethod
+    def _repository_environment_root() -> Path:
+        workspace_environment_root = (
+            settings.WORKSPACES_DIR / "python-environments"
+        )
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if (
+            os.name == "nt"
+            and local_app_data
+            and len(str(workspace_environment_root)) > 120
+        ):
+            return (
+                Path(local_app_data) / "AUTONOMA" / "python-environments"
+            ).resolve()
+        return workspace_environment_root.resolve()
+
+    async def prepare_repository_environment(
+        self, workspace_dir: Path, repository_id: str
+    ) -> Tuple[str, bool]:
+        self.dependency_warnings = []
+        requirements_path = workspace_dir / "requirements.txt"
+        if not requirements_path.exists():
+            return sys.executable, False
+        if requirements_path.is_symlink() or not SecuritySandbox.is_safe_subpath(
+            workspace_dir, requirements_path.resolve()
+        ):
+            raise RuntimeError("Repository requirements.txt is not a safe file.")
+        try:
+            if requirements_path.stat().st_size > MAX_REQUIREMENTS_FILE_BYTES:
+                raise RuntimeError(
+                    "Repository requirements.txt exceeds the 1 MB limit."
+                )
+            requirements_text = requirements_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(
+                f"Could not read repository requirements.txt: {exc}"
+            ) from exc
+        requirement_lines = [
+            line.strip()
+            for line in requirements_text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if any(
+            line.startswith(("-", ".", "/", "\\"))
+            or "://" in line
+            or " @ " in line
+            for line in requirement_lines
+        ):
+            raise RuntimeError(
+                "Repository requirements.txt contains a pip option, URL, or local "
+                "path. Only package requirements from the configured package index "
+                "are supported."
+            )
+
+        used_imports = self._repository_import_roots(workspace_dir)
+        selected_requirements = requirement_lines
+        skipped_requirements: List[str] = []
+        if used_imports:
+            selected_requirements = []
+            for line in requirement_lines:
+                match = re.match(r"([A-Za-z0-9_.-]+)", line)
+                if not match:
+                    selected_requirements.append(line)
+                    continue
+                package_name = match.group(1).lower().replace("_", "-")
+                import_name = {
+                    "beautifulsoup4": "bs4",
+                    "openai-whisper": "whisper",
+                    "opencv-python": "cv2",
+                    "pillow": "PIL",
+                    "pyyaml": "yaml",
+                    "python-dateutil": "dateutil",
+                    "python-dotenv": "dotenv",
+                    "scikit-learn": "sklearn",
+                }.get(package_name, package_name.replace("-", "_"))
+                if import_name in used_imports:
+                    selected_requirements.append(line)
+                else:
+                    skipped_requirements.append(line)
+            if skipped_requirements:
+                self.dependency_warnings.append(
+                    "Repository test environment omitted requirements not imported "
+                    "at module load (typically optional/lazy dependencies): "
+                    + ", ".join(skipped_requirements)
+                )
+
+        install_requirements_path = requirements_path
+        if selected_requirements != requirement_lines:
+            install_requirements_path = (
+                workspace_dir
+                / f".autonoma-test-requirements-{uuid.uuid4().hex}.txt"
+            )
+            if (
+                install_requirements_path.exists()
+                or install_requirements_path.is_symlink()
+                or not SecuritySandbox.is_safe_subpath(
+                    workspace_dir, install_requirements_path.resolve()
+                )
+            ):
+                raise RuntimeError(
+                    "Temporary test requirements path is not safe to write."
+                )
+            install_requirements_path.write_text(
+                "\n".join(selected_requirements) + "\n", encoding="utf-8"
+            )
+
+        requirements_hash = hashlib.sha256(
+            (
+                requirements_text
+                + "\n"
+                + "\n".join(selected_requirements)
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        repository_hash = hashlib.sha256(
+            repository_id.encode("utf-8")
+        ).hexdigest()[:16]
+        environment_root = self._repository_environment_root()
+        environment_dir = environment_root / (
+            f"{repository_hash}-{requirements_hash}"
+        )
+        if not SecuritySandbox.is_safe_subpath(environment_root, environment_dir):
+            raise RuntimeError("Repository Python environment path is invalid.")
+
+        lock = _ENVIRONMENT_LOCKS.setdefault(
+            str(environment_dir), asyncio.Lock()
+        )
+        async with lock:
+            if environment_dir.is_symlink():
+                raise RuntimeError("Repository Python environment path is unsafe.")
+            python_executable = self._venv_python_path(environment_dir)
+            ready_marker = environment_dir / ".autonoma-ready"
+            if python_executable.is_file() and ready_marker.is_file():
+                return str(python_executable), True
+
+            if environment_dir.exists() and not python_executable.is_file():
+                shutil.rmtree(environment_dir)
+            environment_root.mkdir(parents=True, exist_ok=True)
+
+            if not python_executable.is_file():
+                setup_env = self._test_environment(
+                    workspace_dir, include_user_site=False
+                )
+                await self._run_dependency_command(
+                    [sys.executable, "-m", "venv", str(environment_dir)],
+                    workspace_dir,
+                    setup_env,
+                    "Creating repository Python environment",
+                )
+            install_env = self._test_environment(
+                workspace_dir,
+                include_user_site=False,
+                python_executable=str(python_executable),
+            )
+            install_command = [
+                str(python_executable),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--only-binary=:all:",
+            ]
+            if selected_requirements:
+                install_command.extend([
+                    "--requirement",
+                    str(install_requirements_path),
+                ])
+            install_command.extend([
+                "blinker>=1.9,<2",
+                "coverage>=7.4.4",
+                "pytest>=8.1.0",
+            ])
+            await self._run_dependency_command(
+                install_command,
+                workspace_dir,
+                install_env,
+                "Installing repository requirements",
+            )
+            ready_marker.write_text(requirements_hash, encoding="utf-8")
+            return str(python_executable), True
+
+    @staticmethod
+    def _repository_import_roots(workspace_dir: Path) -> set[str]:
+        excluded_directories = {
+            ".git", ".venv", "venv", "node_modules", "__pycache__",
+            "site-packages",
+        }
+        imports: set[str] = set()
+        found_source = False
+        for source_path in workspace_dir.rglob("*.py"):
+            if any(part.lower() in excluded_directories for part in source_path.parts):
+                continue
+            try:
+                if (
+                    source_path.is_symlink()
+                    or not SecuritySandbox.is_safe_subpath(
+                        workspace_dir, source_path.resolve()
+                    )
+                    or source_path.stat().st_size > MAX_REQUIREMENTS_FILE_BYTES
+                ):
+                    continue
+                tree = ast.parse(source_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, SyntaxError):
+                continue
+            found_source = True
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    imports.update(alias.name.split(".", 1)[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imports.add(node.module.split(".", 1)[0])
+        return imports if found_source else set()
+
+    @staticmethod
+    async def _run_dependency_command(
+        command: List[str],
+        workspace_dir: Path,
+        env: Dict[str, str],
+        description: str,
+    ) -> None:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(workspace_dir),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"{description} could not start: {exc}") from exc
+
+        try:
+            output, _ = await asyncio.wait_for(
+                process.communicate(),
+                timeout=DEPENDENCY_SETUP_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            process.kill()
+            output, _ = await process.communicate()
+            detail = SecuritySandbox.redact_secrets(
+                output.decode("utf-8", errors="replace")
+            )[-2000:]
+            raise RuntimeError(
+                f"{description} timed out after "
+                f"{DEPENDENCY_SETUP_TIMEOUT_SECONDS} seconds. {detail}"
+            ) from exc
+
+        if process.returncode != 0:
+            detail = SecuritySandbox.redact_secrets(
+                output.decode("utf-8", errors="replace")
+            )[-4000:]
+            raise RuntimeError(
+                f"{description} failed with exit code {process.returncode}. {detail}"
+            )
+
+    @staticmethod
+    def _test_environment(
+        workspace_dir: Path,
+        include_user_site: bool = True,
+        python_executable: Optional[str] = None,
+    ) -> Dict[str, str]:
         allowed = (
             "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP",
             "HOME", "USERPROFILE", "LANG",
         )
         env = {key: os.environ[key] for key in allowed if key in os.environ}
         python_paths = [str(workspace_dir)]
-        user_site = site.getusersitepackages()
-        if isinstance(user_site, str):
-            python_paths.append(user_site)
+        if include_user_site:
+            user_site = site.getusersitepackages()
+            if isinstance(user_site, str):
+                python_paths.append(user_site)
+            else:
+                python_paths.extend(user_site)
         else:
-            python_paths.extend(user_site)
+            env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONPATH"] = os.pathsep.join(python_paths)
+        if python_executable:
+            python_directory = str(Path(python_executable).parent)
+            env["PATH"] = os.pathsep.join(
+                [python_directory, env.get("PATH", "")]
+            )
         return env
 
     @staticmethod
@@ -341,14 +660,32 @@ class TestExecutionAgent(BaseAgent):
         result = await session.execute(statement)
         unique_cases: List[TestCase] = []
         seen_paths = set()
+        seen_source_tests = set()
         repository_root = Path(repository_path).resolve() if repository_path else None
         from backend.app.agents.generation import TestGenerationAgent
 
         for case in result.scalars().all():
             path = case.file_path or case.id
-            if path in seen_paths:
+            is_generated_case = path.replace("\\", "/").startswith(
+                "tests/generated/"
+            )
+            if is_generated_case and path in seen_paths:
                 continue
-            seen_paths.add(path)
+            if is_generated_case:
+                seen_paths.add(path)
+            else:
+                classname = next(
+                    (
+                        reference.get("test_classname")
+                        for reference in case.source_references or []
+                        if reference.get("origin") == "repository_test"
+                    ),
+                    "",
+                )
+                source_key = (path, classname, case.name)
+                if source_key in seen_source_tests:
+                    continue
+                seen_source_tests.add(source_key)
 
             if (
                 repository_root

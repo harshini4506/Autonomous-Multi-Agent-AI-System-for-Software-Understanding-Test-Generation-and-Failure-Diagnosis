@@ -206,9 +206,7 @@ class LLMAdapter:
 
     def _generate_simulated_completion(self, prompt: str, json_mode: bool) -> str:
         """
-        High-fidelity deterministic research simulator for planning, test generation,
-        diagnosis, and self-healing. Guarantees 100% executable and syntactically valid outputs
-        when running locally without API keys.
+        Deterministic local responses for development without a configured model.
         """
         prompt_lower = prompt.lower()
 
@@ -230,54 +228,13 @@ class LLMAdapter:
         # 2. Test Plan request
         elif "test plan" in prompt_lower or "plan" in prompt_lower or "scenarios" in prompt_lower:
             return json.dumps({
-                "title": "Comprehensive AI Test Plan",
-                "strategy_summary": "Systematic verification of core domain services, boundary edge cases, input validation, and API contracts.",
-                "scenarios": [
-                    {
-                        "id": "SCEN-01",
-                        "title": "Valid Cart Calculation",
-                        "category": "functional",
-                        "priority": "critical",
-                        "target_functionality": "Cart item total aggregation",
-                        "target_file": "app/services/cart_service.py",
-                        "description": "Ensure total cost equals sum of price * quantity for items.",
-                        "preconditions": "Non-empty cart with positive quantities",
-                        "expected_outcome": "Returns exact float sum without precision loss."
-                    },
-                    {
-                        "id": "SCEN-02",
-                        "title": "Boundary Discount Limit",
-                        "category": "boundary",
-                        "priority": "high",
-                        "target_functionality": "Discount ceiling enforcement",
-                        "target_file": "app/services/discount_service.py",
-                        "description": "Test orders exceeding maximum tier to ensure discount does not exceed cap.",
-                        "preconditions": "Subtotal > 1000",
-                        "expected_outcome": "Discount capped strictly at max_discount limit."
-                    },
-                    {
-                        "id": "SCEN-03",
-                        "title": "Negative Quantity Rejection",
-                        "category": "negative",
-                        "priority": "high",
-                        "target_functionality": "Input validation on item quantity",
-                        "target_file": "app/services/cart_service.py",
-                        "description": "Attempt to add an item with negative or zero quantity.",
-                        "preconditions": "Invalid item payload with quantity = -1",
-                        "expected_outcome": "Raises ValueError or 422 Unprocessable Entity."
-                    },
-                    {
-                        "id": "SCEN-04",
-                        "title": "Catalog API Endpoint Response",
-                        "category": "api",
-                        "priority": "medium",
-                        "target_functionality": "GET /items route",
-                        "target_file": "app/api/catalog.py",
-                        "description": "Query items list and assert HTTP 200 with JSON schema.",
-                        "preconditions": "Service initialized",
-                        "expected_outcome": "HTTP 200 with list of available products."
-                    }
-                ]
+                "title": "Repository Inventory Test Plan",
+                "strategy_summary": (
+                    "Mock mode does not infer undocumented behavior. Scenarios are "
+                    "derived from this repository's analyzed functions and API routes; "
+                    "add source-backed checks or configure a model for executable tests."
+                ),
+                "scenarios": [],
             })
 
         # 4. Fallback default
